@@ -134,50 +134,11 @@ pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
 - 上下文管理器支持
 
 
-## 📖 API 参考
+## 📖 文档
 
-这里只给出公开方法的简要说明，完整的文档请参考具体的函数文档,在安装了 `qthreadwithreturn` 之后在 IDE 中悬浮就可以查看帮助
+更多具体的使用方法请参考官方文档：
 
-### QThreadWithReturn
-
-带返回值的 Qt 线程类，提供类似 `concurrent.futures.Future` 的 API。
-
-| 方法                                                   | 描述                         |
-| ------------------------------------------------------ | ---------------------------- |
-| `start(timeout_ms: int = -1)`                          | 启动线程执行任务             |
-| `result(timeout_ms: int = -1)`                         | 获取任务执行结果，阻塞等待   |
-| `exception(timeout_ms: int = -1)`                      | 获取任务执行时抛出的异常     |
-| `cancel(force_stop: bool = False)`                     | 取消线程执行                 |
-| `running()`                                            | 检查任务是否正在运行         |
-| `done()`                                               | 检查任务是否已完成           |
-| `cancelled()`                                          | 检查任务是否被取消           |
-| `wait(timeout_ms: int = -1, force_stop: bool = False)` | 等待任务完成                 |
-| `add_done_callback(callback: Callable)`                | 添加任务成功完成后的回调函数 |
-| `add_failure_callback(callback: Callable)`             | 添加任务失败后的回调函数     |
-
-### QThreadPoolExecutor
-
-线程池执行器，API 兼容 `concurrent.futures.ThreadPoolExecutor`。
-
-不建议使用 `with` 语句，因为在 GUI 应用中会导致 UI 阻塞。
-
-#### 静态方法
-
-| 方法                                                                   | 返回类型                        | 描述                                       |
-| ---------------------------------------------------------------------- | ------------------------------- | ------------------------------------------ |
-| `as_completed(fs: Iterable["QThreadWithReturn"], timeout: float = -1)` | `Iterator["QThreadWithReturn"]` | 返回一个迭代器，按完成顺序生成 Future 对象 |
-
-#### 实例方法
-
-| 方法                                                                                      | 描述                                       |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `submit(fn: Callable, /, *args, **kwargs)`                                                | 提交任务到线程池执行                       |
-| `shutdown(wait: bool = False, *, cancel_futures: bool = False, force_stop: bool = False)` | 关闭线程池                                 |
-| `add_done_callback(callback: Callable)`                                                   | 添加池级别完成回调，当所有任务完成时执行   |
-| `add_failure_callback(callback: Callable)`                                                | 添加任务级别失败回调，当任何任务失败时执行 |
-
-- **add_done_callback**：当所有活跃任务完成且没有待处理任务时触发
-- **add_failure_callback**：每个失败任务都会触发一次
+- 官方文档: [https://271374667.github.io/QThreadWithReturn/](https://271374667.github.io/QThreadWithReturn/)
 
 ## 📄 许可证
 
