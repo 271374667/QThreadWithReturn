@@ -9,3 +9,14 @@ wheels/
 # Virtual environments
 .venv
 .idea
+claude生成的文档
+claudedocs
+.claude
+.vscode
+.serena
+测试
+参考文献
+CLAUDE.md
+.todo
+.benchmarks
+.gitignore
