@@ -129,7 +129,6 @@ if __name__ == "__main__":
 
 ### 📖 使用指南
 - **[快速开始](guides/getting-started.md)** - 快速入门指南
-- **[高级用法](guides/advanced.md)** - 高级用法和最佳实践
 
 ### 💡 完整示例
 - **[QThreadWithReturn 应用示例](examples/qthread-with-return-example.md)** - QThreadWithReturn 应用示例
