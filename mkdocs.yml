@@ -99,7 +99,6 @@ nav:
   - 首页: index.md
   - 用户指南:
       - 快速开始: guides/getting-started.md
-      - 高级用法: guides/advanced.md
   - API 参考:
       - QThreadWithReturn: api/qthread_with_return.md
       - QThreadPoolExecutor: api/qthread_pool_executor.md

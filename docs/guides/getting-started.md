@@ -245,8 +245,7 @@ pool.shutdown()
 
 - [API 参考](../api/qthread_with_return.md) - QThreadWithReturn API 文档
 - [API 参考](../api/qthread_pool_executor.md) - QThreadPoolExecutor API 文档
-- [高级用法](advanced.md) - 更复杂的使用场景
-- [银行交易系统示例](../examples/bank-transaction.md) - 完整的银行交易系统应用
-- [数据处理管道示例](../examples/data-processing-pipeline.md) - 数据处理管道应用
+- [QThreadWithReturn 应用示例](../examples/qthread-with-return-example.md) - 完整的应用示例
+- [QThreadPoolExecutor 应用示例](../examples/qthread-pool-executor-example.md) - 线程池应用示例
 
 开始构建您的多线程应用吧！
