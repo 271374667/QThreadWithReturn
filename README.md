@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://python.org)
 [![PySide6](https://img.shields.io/badge/PySide6-6.4+-green.svg)](https://www.qt.io/qt-for-python)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-241%20passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-252%20passed-brightgreen.svg)](tests/)
 
 基于 PySide6 的多线程高度封装库，简化 GUI 应用中的多线程编程。
 
@@ -17,23 +17,11 @@
 
 ## 简介
 
-**该库针对需要后台耗时运行，且只有在完成后才需要更新 UI 的场景**
-进行了高度封装，例如进行网络爬虫获取数据，或者进行大规模数据处理，通过回调函数的方式代替了信号与槽机制，能够在保持高封装性的同时，减少大量信号的使用，同时内部自动处理了线程的启动、结束和资源回收等问题，使得多线程编程变得更加简单和直观。
-
-*如果是需要在线程运行过程中频繁更新 UI 的场景，或者需要线程间频繁通信的场景，建议使用传统的 `QThread` 和信号槽机制*
+`QThreadWithReturn` 灵感来自日常的工作以及该库的前辈 `qasync` 库，由于 qasync 会有异步传染的问题，如果需要在以往的项目里面引入 qasync 会导致需要对现有代码进行大规模的修改。QThreadWithReturn 为了能够在旧项目里面渐进式地引入多线程编程，提供了一个类似于 `concurrent.futures.Future` 的 API，能够让您在不改变现有代码结构的情况下，轻松地改善多线程。
 
 ## 快速开始
 
-**首先您的逻辑和界面代码应该是分离的**，不能写在同一个类里面，最好分为多个 `.py` 文件。其次是写在同一个 `.py`
-文件但是不同的类里面。如果逻辑和界面的操作写在一起反而不如原本的 `QThread` 方式，会导致您的项目更加混乱。
-
-下面是一个简单的银行取款的例子，假设取款是一个耗时操作，他是一系列复杂的逻辑操作，于是他被写在另一个类 `Bank` 里面，而界面代码写在
-`MyWindow` 里面。
-界面当中有一个按钮，当点击之后会调用 `Bank` 里面的 `draw` 方法进行取款操作，取款成功之后会更新界面。
-其中 `draw` 方法的返回值会被 `QThreadWithReturn` 自动捕获，然后传入 `finished` 函数，而如果发生异常则会传入 `failure` 函数。
-
-其中的 `finished` 和 `failure` 函数都是线程运行完毕之后运行的回调函数，**都是在主线程中运行的，所以可以直接操作界面控件**
-，以及访问各种类的属性。
+下面是一个简单的银行取款的例子
 
 ```python
 """
@@ -111,22 +99,18 @@ if __name__ == '__main__':
 
 ```
 
-从上面其实就能看到 QThreadWithReturn
-的优势，对于原本需要使用信号来传递的返回值和异常，现在都可以通过回调函数来处理，而且逻辑都可以通过闭包的形式写在相应的方法里面，
-而不会污染其他的命名空间，即使出现了问题也能很快定位到问题所在。您也无需担心内存泄漏的问题，因为 QThreadWithReturn
-会自动处理线程的结束和资源回收。
-假设您的项目中有很多类似的耗时操作需要在后台运行，并且只有在完成后才需要更新 UI，那么使用 QThreadWithReturn
-会让您的代码变得更加简洁、安全、易读。
+## 🚀 安装
 
-### 总结
+```bash
+# 使用 uv
+uv add qthreadwithreturn
 
-1. 逻辑代码和界面代码分离
-2. 创建一个 QThreadWithReturn 对象，传入需要运行的函数和参数
-3. 使用 `add_done_callback` 方法添加成功回调函数(可选,如果不需要结束后修改界面或者获取返回值可以不添加)
-4. 使用 `add_failure_callback` 方法添加失败回调函数(可选,如果不需要处理异常可以不添加)
-5. 调用 `start` 方法启动线程
+uv sync # 安装依赖
 
-建议使用闭包函数的方式来定义回调函数，这样可以避免命名冲突，并且可以直接访问类的属性和方法。
+# 使用 pip  
+pip install qthreadwithreturn
+pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
+```
 
 ## ✨ 特性
 
@@ -149,18 +133,6 @@ if __name__ == '__main__':
 - 完整的类型提示
 - 上下文管理器支持
 
-## 🚀 安装
-
-```bash
-# 使用 uv
-uv add qthreadwithreturn
-
-uv sync # 安装依赖
-
-# 使用 pip  
-pip install qthreadwithreturn
-pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
-```
 
 ## 📖 API 参考
 
@@ -170,18 +142,18 @@ pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
 
 带返回值的 Qt 线程类，提供类似 `concurrent.futures.Future` 的 API。
 
-| 方法                                                     | 描述             |
-|--------------------------------------------------------|----------------|
-| `start(timeout_ms: int = -1)`                          | 启动线程执行任务       |
-| `result(timeout_ms: int = -1)`                         | 获取任务执行结果，阻塞等待  |
-| `exception(timeout_ms: int = -1)`                      | 获取任务执行时抛出的异常   |
-| `cancel(force_stop: bool = False)`                     | 取消线程执行         |
-| `running()`                                            | 检查任务是否正在运行     |
-| `done()`                                               | 检查任务是否已完成      |
-| `cancelled()`                                          | 检查任务是否被取消      |
-| `wait(timeout_ms: int = -1, force_stop: bool = False)` | 等待任务完成         |
+| 方法                                                   | 描述                         |
+| ------------------------------------------------------ | ---------------------------- |
+| `start(timeout_ms: int = -1)`                          | 启动线程执行任务             |
+| `result(timeout_ms: int = -1)`                         | 获取任务执行结果，阻塞等待   |
+| `exception(timeout_ms: int = -1)`                      | 获取任务执行时抛出的异常     |
+| `cancel(force_stop: bool = False)`                     | 取消线程执行                 |
+| `running()`                                            | 检查任务是否正在运行         |
+| `done()`                                               | 检查任务是否已完成           |
+| `cancelled()`                                          | 检查任务是否被取消           |
+| `wait(timeout_ms: int = -1, force_stop: bool = False)` | 等待任务完成                 |
 | `add_done_callback(callback: Callable)`                | 添加任务成功完成后的回调函数 |
-| `add_failure_callback(callback: Callable)`             | 添加任务失败后的回调函数   |
+| `add_failure_callback(callback: Callable)`             | 添加任务失败后的回调函数     |
 
 ### QThreadPoolExecutor
 
@@ -191,40 +163,21 @@ pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
 
 #### 静态方法
 
-| 方法                                                                     | 返回类型                            | 描述                        |
-|------------------------------------------------------------------------|---------------------------------|---------------------------|
+| 方法                                                                   | 返回类型                        | 描述                                       |
+| ---------------------------------------------------------------------- | ------------------------------- | ------------------------------------------ |
 | `as_completed(fs: Iterable["QThreadWithReturn"], timeout: float = -1)` | `Iterator["QThreadWithReturn"]` | 返回一个迭代器，按完成顺序生成 Future 对象 |
 
 #### 实例方法
 
-| 方法                                                                                        | 描述                    |
-|-------------------------------------------------------------------------------------------|-----------------------|
-| `submit(fn: Callable, /, *args, **kwargs)`                                                | 提交任务到线程池执行            |
-| `shutdown(wait: bool = False, *, cancel_futures: bool = False, force_stop: bool = False)` | 关闭线程池                 |
-| `add_done_callback(callback: Callable)`                                                   | 添加池级别完成回调，当所有任务完成时执行  |
+| 方法                                                                                      | 描述                                       |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `submit(fn: Callable, /, *args, **kwargs)`                                                | 提交任务到线程池执行                       |
+| `shutdown(wait: bool = False, *, cancel_futures: bool = False, force_stop: bool = False)` | 关闭线程池                                 |
+| `add_done_callback(callback: Callable)`                                                   | 添加池级别完成回调，当所有任务完成时执行   |
 | `add_failure_callback(callback: Callable)`                                                | 添加任务级别失败回调，当任何任务失败时执行 |
 
 - **add_done_callback**：当所有活跃任务完成且没有待处理任务时触发
 - **add_failure_callback**：每个失败任务都会触发一次
-
-### 🛠️ 开发环境设置
-
-本项目使用 uv 进行配置，您可以前往 https://docs.astral.sh/uv/ 了解更多关于 uv 的相关内容。
-
-```bash
-# 克隆仓库
-git clone https://github.com/271374667/QThreadWithReturn.git
-cd QThreadWithReturn
-
-# 使用 uv 安装依赖
-uv sync
-
-# 运行测试
-uv run pytest
-
-# 运行演示
-uv run python -m demo.thread_demo_gui
-```
 
 ## 📄 许可证
 
