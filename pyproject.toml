@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qthreadwithreturn"
-version = "1.6.12"
+version = "1.6.19"
 description = "PySide6 高级线程工具库 - 带返回值的线程类和线程池执行器"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "MIT"
@@ -46,6 +46,9 @@ default = true
 
 [dependency-groups]
 dev = [
+    "mkdocs-material>=9.6.23",
     "pyside6>=6.9.1",
     "pytest>=8.4.1",
+    "pytest-timeout>=2.1.0",
+    "pytest-xdist>=3.0.0",
 ]

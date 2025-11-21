@@ -67,9 +67,12 @@ class TestBoundaryConditions:
         thread.start(timeout_ms)
 
         if expected_behavior in ["immediate", "very_short", "too_short"]:
-            # 这些超时应该取消线程
+            # 这些超时应该触发 TimeoutError
             wait_with_events(200)  # 给更多时间让超时触发
-            assert thread.cancelled(), f"{expected_behavior}超时应该取消线程"
+            assert thread.done(), f"{expected_behavior}超时应该完成线程"
+            # 验证是 TimeoutError 而不是取消
+            exc = thread.exception(timeout_ms=0)
+            assert isinstance(exc, TimeoutError), f"{expected_behavior}超时应该抛出 TimeoutError"
         else:
             # 其他情况应该正常完成
             result = thread.result(timeout_ms=2000)
