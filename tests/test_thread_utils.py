@@ -722,18 +722,66 @@ class TestQThreadWithReturn:
         assert not thread.running(), "Thread should not be running after cancellation"
 
     def test_timeout_functionality(self, qapp, slow_function):
-        """测试超时功能"""
+        """测试超时功能 - 应该触发 TimeoutError 异常"""
+        exception_captured = []
+
+        def on_failure(exc):
+            exception_captured.append(exc)
+
         # 创建一个会超时的线程（设置较短的超时时间）
         thread = QThreadWithReturn(slow_function, duration=1.0)
+        thread.add_failure_callback(on_failure)
         # 启动线程
-        thread.start(200)
+        thread.start(200)  # 200ms 超时
 
         # 等待超时发生
         wait_with_events(500)
 
-        # 验证线程被取消（超时后自动force_stop）
-        assert thread.cancelled(), "Thread should be cancelled due to timeout"
+        # 验证失败回调被触发并接收到 TimeoutError
+        assert len(exception_captured) == 1, "Failure callback should be called once"
+        assert isinstance(exception_captured[0], TimeoutError), "Exception should be TimeoutError"
+
+        # 验证线程状态
+        assert thread.done(), "Thread should be done after timeout"
         assert not thread.running(), "Thread should not be running after timeout"
+
+        # 验证 exception() 方法返回 TimeoutError
+        exc = thread.exception(timeout_ms=0)
+        assert isinstance(exc, TimeoutError), "exception() should return TimeoutError"
+
+        # 验证 result() 抛出 TimeoutError
+        with pytest.raises(TimeoutError):
+            thread.result(timeout_ms=0)
+
+    def test_timeout_triggers_multiple_callbacks(self, qapp):
+        """测试超时触发多个失败回调"""
+        callback_count = []
+
+        def callback1(exc):
+            callback_count.append(1)
+            assert isinstance(exc, TimeoutError), "callback1 should receive TimeoutError"
+
+        def callback2(exc):
+            callback_count.append(2)
+            assert isinstance(exc, TimeoutError), "callback2 should receive TimeoutError"
+
+        def callback3():
+            # 无参数回调也应该被触发
+            callback_count.append(3)
+
+        thread = QThreadWithReturn(lambda: time.sleep(2))
+        thread.add_failure_callback(callback1)
+        thread.add_failure_callback(callback2)
+        thread.add_failure_callback(callback3)
+        thread.start(100)  # 100ms 超时
+
+        wait_with_events(300)
+
+        # 验证所有回调都被触发
+        assert len(callback_count) == 3, "All three callbacks should be triggered"
+        assert 1 in callback_count, "callback1 should be called"
+        assert 2 in callback_count, "callback2 should be called"
+        assert 3 in callback_count, "callback3 should be called"
 
     def test_callback_parameter_validation(self, qapp):
         """测试回调函数参数验证"""
@@ -1779,10 +1827,10 @@ class TestSpecificCodeBranches:
         """测试as_completed方法处理空futures列表 - 简化避免系统崩溃"""
         import sys
 
-        # 紧急栈保护
+        # 栈保护 - 使用较高的限制以兼容 pytest-xdist 并行测试
         original_limit = sys.getrecursionlimit()
         try:
-            sys.setrecursionlimit(50)  # 极低递归限制
+            sys.setrecursionlimit(200)  # 兼容 xdist worker 初始化
 
             # 最简单的测试，无额外处理
             empty_futures = []
@@ -1797,10 +1845,11 @@ class TestSpecificCodeBranches:
         """测试as_completed方法处理立即完成的futures - 简化防崩溃"""
         import sys
 
-        # 栈保护
+        # 栈保护 - 使用较高的限制以兼容 pytest-xdist 并行测试
+        # 50 对于 xdist worker 中的 PySide6 初始化来说太低
         original_limit = sys.getrecursionlimit()
         try:
-            sys.setrecursionlimit(50)
+            sys.setrecursionlimit(200)
 
             def instant_task():
                 return "instant"

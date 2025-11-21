@@ -1,11 +1,15 @@
 import contextlib
 import inspect
+import os
 import sys
 import threading
+import time
+import warnings
 from concurrent.futures import CancelledError, TimeoutError
 from typing import Callable, Optional, Iterable, Iterator, Set, Tuple
 
 from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
 
 from qthreadwithreturn.qthread_with_return import QThreadWithReturn
 
@@ -74,8 +78,6 @@ class QThreadPoolExecutor:
             ...     initargs=("Test",)
             ... )
         """
-        import os
-
         self._max_workers = max_workers or min(
             (os.cpu_count() or 1) * 2, 32
         )  # 限制最大线程数避免资源耗尽
@@ -278,7 +280,7 @@ class QThreadPoolExecutor:
 
             except Exception as e:
                 # STRESS TEST FIX: Rollback on failure
-                print(f"Error starting task: {e}", file=sys.stderr)
+                # PYTEST-XDIST FIX: 避免在异常处理中使用 print()，因为它可能触发递归
                 with contextlib.suppress(Exception):
                     # Disconnect signal if connected
                     if hasattr(future, "_pool_connection"):
@@ -330,9 +332,6 @@ class QThreadPoolExecutor:
             >>> # UI应用中推荐使用异步关闭
             >>> pool.shutdown()  # 不阻塞主线程
         """
-        import warnings
-        import time
-        from PySide6.QtWidgets import QApplication
 
         # PRIORITY 1: force_stop 最高优先级路径 - 改进版
         if force_stop:
@@ -628,8 +627,6 @@ class QThreadPoolExecutor:
             return
         self._done_callbacks_executed = True
 
-        from PySide6.QtWidgets import QApplication
-
         app = QApplication.instance()
 
         # 复制回调列表避免迭代时修改
@@ -727,7 +724,6 @@ class QThreadPoolExecutor:
         Args:
             exception: 任务抛出的异常对象。
         """
-        from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance()
 
@@ -788,8 +784,6 @@ class QThreadPoolExecutor:
             ...     result = future.result()
             ...     print(f"Task completed with result: {result}")
         """
-        import time
-
         # 验证 timeout_ms 参数类型
         if not isinstance(timeout_ms, (int, float)):
             raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
@@ -812,7 +806,6 @@ class QThreadPoolExecutor:
                     raise TimeoutError()
             # CRITICAL FIX: Must process Qt events to allow futures to complete
             # Previously just slept, preventing signal/callback execution
-            from PySide6.QtWidgets import QApplication
 
             app = QApplication.instance()
             if app is not None:
