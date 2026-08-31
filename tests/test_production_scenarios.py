@@ -309,13 +309,12 @@ class TestThreadPoolSaturation:
         def task():
             return "task_result"
 
-        # Pool with failing initializer - task should still execute
-        # (initializer exceptions are caught and logged, but don't block task execution)
+        # Initializer failure must be observable; the task cannot run in a
+        # partially initialized worker context.
         with QThreadPoolExecutor(max_workers=2, initializer=bad_initializer) as pool:
             future = pool.submit(task)
-            # Task executes despite initializer failure
-            result = future.result(timeout_ms=1000)
-            assert result == "task_result"
+            with pytest.raises(RuntimeError, match="Initializer failed"):
+                future.result(timeout_ms=1000)
 
     def test_rapid_submit_cancel_cycles(self, qapp):
         """Test rapid submit/cancel cycles don't cause resource leaks"""

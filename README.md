@@ -17,7 +17,7 @@
 
 ## 简介
 
-`QThreadWithReturn` 灵感来自日常的工作以及该库的前辈 `qasync` 库，由于 qasync 会有异步传染的问题，如果需要在以往的项目里面引入 qasync 会导致需要对现有代码进行大规模的修改。QThreadWithReturn 为了能够在旧项目里面渐进式地引入多线程编程，提供了一个类似于 `concurrent.futures.Future` 的 API，能够让您在不改变现有代码结构的情况下，轻松地改善多线程。
+`QThreadWithReturn` 灵感来自日常的工作以及该库的前辈 `qasync` 库，由于 qasync 会有异步传染的问题，如果需要在以往的项目里面引入 qasync 会导致需要对现有代码进行大规模的修改。QThreadWithReturn 为了能够在旧项目里面渐进式地引入多线程编程，提供了一个类似于 `concurrent.futures.Future` 的 API，能够让您在不改变现有代码结构的情况下，轻松地改善多线程。它与 `concurrent.futures` 的命名和基本工作流相近，但回调参数、超时单位和强制停止选项属于本库自己的约定。
 
 ## 快速开始
 
@@ -116,7 +116,7 @@ pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
 
 ### 🎯 QThreadWithReturn
 
-- `concurrent.futures.Future` 的 API，无需二次学习，快速上手
+- `concurrent.futures.Future` 风格的 API，便于迁移已有工作流
 - 内置超时控制和任务取消(包括强制停止)
 - 自动管理线程生命周期，防止内存泄漏
 - 支持任意可调用对象（函数、方法、lambda 等）
@@ -125,7 +125,7 @@ pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
 
 ### 🏊‍♂️ QThreadPoolExecutor
 
-- `concurrent.futures.ThreadPoolExecutor` 的 API，无需二次学习，快速上手
+- `concurrent.futures.ThreadPoolExecutor` 风格的 API，并提供 Qt 集成扩展
 - 线程池管理和任务调度
 - 支持线程初始化器和命名
 - 支持 `as_completed` 方法按完成顺序处理任务

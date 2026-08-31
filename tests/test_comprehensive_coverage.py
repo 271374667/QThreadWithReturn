@@ -138,10 +138,10 @@ class TestErrorHandling:
         with QThreadPoolExecutor(
             max_workers=1, initializer=failing_initializer
         ) as pool:
-            # 尽管初始化器失败，任务应该仍能执行
+            # 初始化失败必须可观察，不能在未初始化状态下继续任务。
             future = pool.submit(dummy_task)
-            result = future.result()
-            assert result == "success"
+            with pytest.raises(RuntimeError, match="Initializer failed"):
+                future.result()
 
     def test_callback_exception_handling(self, qapp):
         """测试回调异常不影响主程序"""

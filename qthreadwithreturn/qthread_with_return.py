@@ -114,19 +114,27 @@ class QThreadWithReturn(QObject):
 
         # 线程相关
         self._thread: Optional[QThread] = None
+        self._python_thread: Optional[threading.Thread] = None
         self._worker: Optional["_Worker"] = None
+        self._started: bool = False
+        self._use_qt_mode: bool = False
 
         # 回调函数 - 支持多个回调（与标准库行为一致）
         self._done_callbacks: list = []  # [(callback, param_count), ...]
         self._failure_callbacks: list = []  # [(callback, param_count), ...]
+        self._done_callbacks_dispatched: bool = False
+        self._failure_callbacks_dispatched: bool = False
 
         # 状态管理
         self._result: Any = None
-        self._exception: Optional[Exception] = None
+        self._exception: Optional[BaseException] = None
         self._is_cancelled: bool = False
         self._is_finished: bool = False
         self._is_force_stopped: bool = False
         self._thread_really_finished: bool = False  # 真正的线程完成状态
+        self._cancel_requested: bool = False
+        self._terminal_exception_on_stop: Optional[BaseException] = None
+        self._completion_notified: bool = False
 
         # 超时管理
         self._timeout_timer: Optional[QTimer] = None
@@ -138,6 +146,13 @@ class QThreadWithReturn(QObject):
 
         # 备用同步机制（用于无Qt应用时）- 延迟初始化以避免PySide6导入钩子递归
         self._completion_event: Optional[threading.Event] = None
+        self._completion_event_lock: threading.Lock = threading.Lock()
+
+        # Internal completion observers are used by QThreadPoolExecutor.  They
+        # deliberately do not rely on Qt signal delivery, so the standard
+        # Python backend also works when no Qt application/event loop exists.
+        self._internal_done_callbacks: list[Callable[[], None]] = []
+        self._internal_callbacks_lock: threading.Lock = threading.Lock()
 
         # 信号连接状态跟踪
         self._signals_connected: bool = False
@@ -145,6 +160,7 @@ class QThreadWithReturn(QObject):
         # SECURITY FIX: Cleanup re-entry protection
         self._cleanup_in_progress: bool = False
         self._cleanup_lock: threading.Lock = threading.Lock()
+        self._cancel_lock: threading.Lock = threading.Lock()
 
         # THREAD SAFETY FIX: Callback list protection
         self._callbacks_lock: threading.Lock = threading.Lock()
@@ -155,40 +171,32 @@ class QThreadWithReturn(QObject):
 
     def _ensure_completion_event(self) -> threading.Event:
         """延迟初始化completion event以避免PySide6导入钩子递归"""
-        if self._completion_event is None:
-            try:
+        with self._completion_event_lock:
+            if self._completion_event is None:
                 self._completion_event = threading.Event()
-            except RecursionError:
-                # PYTEST-XDIST FIX: 在并行测试环境中，threading.Event() 可能触发递归
-                # 创建一个最小的备用同步对象（仅用于测试环境）
-                class FakeEvent:
-                    def __init__(self):
-                        self._is_set = False
-                        self._start_time = None
-                    def set(self):
-                        self._is_set = True
-                    def wait(self, timeout=None):
-                        # 简化实现：在测试环境中通常任务会立即完成或已经完成
-                        if self._is_set:
-                            return True
-                        # 如果未设置且有超时，返回 False（超时）
-                        if timeout is not None and timeout > 0:
-                            # 在测试环境中，如果未设置则立即返回超时
-                            # 使用已导入的 time 模块（避免内联导入触发递归）
-                            if self._start_time is None:
-                                self._start_time = time.monotonic()
-                            if time.monotonic() - self._start_time >= timeout:
-                                return False
-                        return self._is_set
-                    def is_set(self):
-                        return self._is_set
-                self._completion_event = FakeEvent()
-        return self._completion_event
+            return self._completion_event
+
+    def _add_internal_done_callback(self, callback: Callable[[], None]) -> None:
+        """Register an executor-owned completion observer."""
+        call_now = False
+        with self._internal_callbacks_lock:
+            if self._completion_notified:
+                call_now = True
+            else:
+                self._internal_done_callbacks.append(callback)
+        if call_now:
+            callback()
+
+    def _remove_internal_done_callback(self, callback: Callable[[], None]) -> None:
+        """Remove an executor-owned completion observer if still registered."""
+        with self._internal_callbacks_lock:
+            with contextlib.suppress(ValueError):
+                self._internal_done_callbacks.remove(callback)
 
     def add_done_callback(self, callback: Callable) -> None:
         """添加任务成功完成后的回调函数。
 
-        回调函数会在主线程中执行，支持以下几种形式：
+        Qt 后端会将回调调度到主线程；标准后端直接在完成线程中执行。支持以下形式：
         - 无参数: callback()
         - 单参数: callback(result)
         - 多参数: callback(a, b, c) - 当返回值是元组时自动解包
@@ -212,13 +220,23 @@ class QThreadWithReturn(QObject):
             >>> thread.add_done_callback(lambda x: print(f"Second: {x}"))
         """
         param_count = self._validate_callback(callback, "done_callback")
+        call_now = False
         with self._callbacks_lock:
             self._done_callbacks.append((callback, param_count))
+            call_now = (
+                self._done_callbacks_dispatched
+                and self._is_finished
+                and not self._is_cancelled
+                and not self._is_force_stopped
+                and self._exception is None
+            )
+        if call_now:
+            self._schedule_done_callback(callback, self._result, param_count)
 
     def add_failure_callback(self, callback: Callable) -> None:
         """添加任务失败后的回调函数。
 
-        回调函数会在主线程中执行，支持：
+        Qt 后端会将回调调度到主线程；标准后端直接在完成线程中执行。支持：
         - 无参数: callback()
         - 单参数: callback(exception)
 
@@ -239,8 +257,16 @@ class QThreadWithReturn(QObject):
             >>> thread.add_failure_callback(lambda e: print(f"Cleanup 2: {e}"))
         """
         param_count = self._validate_callback(callback, "failure_callback")
+        call_now = False
         with self._callbacks_lock:
             self._failure_callbacks.append((callback, param_count))
+            call_now = (
+                self._failure_callbacks_dispatched
+                and self._is_finished
+                and self._exception is not None
+            )
+        if call_now:
+            self._schedule_failure_callback(callback, self._exception, param_count)
 
     add_exception_callback = add_failure_callback  # 别名
 
@@ -261,85 +287,55 @@ class QThreadWithReturn(QObject):
             >>> thread.cancel()  # 优雅取消
             >>> thread.cancel(force_stop=True)  # 强制终止
         """
-        # 如果线程还没启动，直接标记为已取消和已完成
-        if self._is_finished or self._is_force_stopped or self._thread_really_finished:
-            return False
+        with self._cancel_lock:
+            if self._is_finished or self._thread_really_finished or self._cancel_requested:
+                return False
+            self._cancel_requested = True
 
-        if not self._thread:
-            self._is_cancelled = True
-            self._is_finished = True
-            # Fix #2: Clear callbacks in early cancel path
+        # Futures are one-shot. Cancelling before start is a terminal state.
+        if not self._started:
+            self._started = True
+            self._store_stopped_state()
+            self._notify_completion()
             self._clear_callbacks()
-            # PYTEST-XDIST FIX: 只在 QObject 正确初始化时才发射信号
-            if getattr(self, '_qobject_initialized', True):
-                with contextlib.suppress(Exception):
-                    self.finished_signal.emit()
             return True
 
-        if not self._thread.isRunning():
-            self._is_cancelled = True
-            self._is_finished = True
-            # PYTEST-XDIST FIX: 只在 QObject 正确初始化时才发射信号
-            if getattr(self, '_qobject_initialized', True):
-                with contextlib.suppress(Exception):
-                    self.finished_signal.emit()
-            return True
-
-        self._is_cancelled = True
+        # A running Python callable cannot be stopped safely. Record a request,
+        # keep the task non-terminal, and only publish cancellation after the
+        # callable has really returned (or a Qt thread was actually terminated).
         if self._worker:
             self._worker._should_stop = True
 
-        # 请求线程中断
-        if self._thread and self._thread.isRunning():
+        if self._use_qt_mode and self._thread and self._thread.isRunning():
             self._thread.requestInterruption()
             if force_stop:
-                # 分阶段强制停止策略
-                self._is_force_stopped = True
-
-                # 第一阶段：请求中断（100ms）
                 if self._thread.wait(100):
-                    # 优雅退出成功
+                    self._store_stopped_state(force_stopped=False)
+                    self._notify_completion()
                     self._thread_really_finished = True
-                    self._clear_callbacks()
-                    self._cleanup_resources()
                     return True
 
-                # 第二阶段：quit（200ms）
                 with contextlib.suppress(AttributeError, RuntimeError):
                     self._thread.quit()
                     if self._thread.wait(200):
-                        # 半优雅退出成功
+                        self._store_stopped_state(force_stopped=False)
+                        self._notify_completion()
                         self._thread_really_finished = True
-                        self._clear_callbacks()
-                        self._cleanup_resources()
                         return True
 
-                # 第三阶段：terminate（最后手段）
                 with contextlib.suppress(AttributeError, RuntimeError):
                     self._thread.terminate()
-                    if not self._thread.wait(2000):
-                        # 即使 wait 超时，也标记为已完成（线程可能已死锁）
+                    terminated = self._thread.wait(2000)
+                    if not terminated:
                         print(
-                            "Warning: Thread did not terminate after 2 seconds, marking as finished anyway",
+                            "Warning: Thread did not terminate after 2 seconds; "
+                            "the future remains non-terminal",
                             file=sys.stderr
                         )
+                        return True
+                    self._store_stopped_state(force_stopped=True)
+                    self._notify_completion()
                     self._thread_really_finished = True
-                # 清理资源
-                self._clear_callbacks()
-                self._cleanup_resources()
-
-                # POOL CLEANUP FIX: Emit finished_signal so pool can remove future from active set
-                # Without this, shutdown(wait=True) hangs forever waiting for force-stopped futures
-                self.finished_signal.emit()
-            else:
-                # 优雅取消路径
-                with contextlib.suppress(AttributeError):
-                    self._thread.quit()
-                    self._thread.wait(100)
-
-        # 确保在取消时也清理资源
-        if not force_stop:
-            self._cleanup_resources()
 
         return True
 
@@ -347,7 +343,7 @@ class QThreadWithReturn(QObject):
         """启动线程执行任务。
 
         Args:
-            timeout_ms: 超时时间（毫秒）。<=0 表示无超时。
+            timeout_ms: 超时时间（毫秒）。`<0` 表示无超时，`0` 表示立即检查。
 
         Raises:
             RuntimeError: 如果线程已在运行。
@@ -364,21 +360,35 @@ class QThreadWithReturn(QObject):
         if not isinstance(timeout_ms, (int, float)):
             raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
 
-        if self._thread and self._thread.isRunning():
-            raise RuntimeError("Thread is already running")
+        # Reserve this one-shot future atomically with cancel().  Without this
+        # lock, an immediate cancel could be overwritten by the state reset
+        # below or arrive before the worker object exists.
+        with self._cancel_lock:
+            if self._started:
+                raise RuntimeError(
+                    "Thread is already running or this one-shot QThreadWithReturn "
+                    "has already been started"
+                )
 
-        # 重置状态
-        self._is_cancelled = False
-        self._is_finished = False
-        self._is_force_stopped = False
-        self._thread_really_finished = False
-        self._result = None
-        self._exception = None
+            # 重置状态
+            self._is_cancelled = False
+            self._is_finished = False
+            self._is_force_stopped = False
+            self._thread_really_finished = False
+            self._cancel_requested = False
+            self._terminal_exception_on_stop = None
+            self._completion_notified = False
+            self._done_callbacks_dispatched = False
+            self._failure_callbacks_dispatched = False
+            self._result = None
+            self._exception = None
+            self._started = True
 
-        # 创建工作线程和worker对象
-        self._thread = QThread()
-        if self._thread_name:
-            self._thread.setObjectName(self._thread_name)
+        app = QApplication.instance()
+        self._use_qt_mode = app is not None
+
+        # Create the worker first. A QThread is only created for the Qt backend;
+        # the standard backend tracks its real threading.Thread separately.
         self._worker = self._Worker(
             self._func,
             self._args,
@@ -391,15 +401,28 @@ class QThreadWithReturn(QObject):
         # 设置直接回调方法（用于无Qt应用时）
         self._worker._parent_result_callback = self._on_finished
         self._worker._parent_error_callback = self._on_error
-
-        # 检查是否有Qt应用来决定使用信号还是直接启动
-        app = QApplication.instance()
+        self._worker._parent_stopped_callback = self._on_stopped
+        self._worker._parent_state_result_callback = self._store_result_state
+        self._worker._parent_state_error_callback = self._store_exception_state
+        self._worker._parent_state_stopped_callback = self._store_stopped_state
+        with self._cancel_lock:
+            if self._cancel_requested:
+                self._worker._should_stop = True
 
         # PYTEST-XDIST FIX: 如果 worker 的 QObject 没有正确初始化（RecursionError 被捕获），
         # 则强制使用标准线程路径，因为 moveToThread 和信号连接需要有效的 QObject
-        use_qt_mode = app is not None and getattr(self._worker, '_qobject_initialized', True)
+        use_qt_mode = (
+            app is not None
+            and threading.current_thread() == threading.main_thread()
+            and getattr(self._worker, '_qobject_initialized', True)
+        )
+        self._use_qt_mode = use_qt_mode
+        self._worker._use_qt_signals = use_qt_mode
 
         if use_qt_mode:
+            self._thread = QThread()
+            if self._thread_name:
+                self._thread.setObjectName(self._thread_name)
             # 将worker移动到线程中（只在Qt模式下）
             self._worker.moveToThread(self._thread)
             # 有Qt应用，使用正常的信号连接
@@ -409,6 +432,7 @@ class QThreadWithReturn(QObject):
                 self._on_finished, Qt.QueuedConnection
             )
             self._worker._error_signal.connect(self._on_error, Qt.QueuedConnection)
+            self._worker._stopped_signal.connect(self._on_stopped, Qt.QueuedConnection)
             self._thread.finished.connect(self._on_thread_finished, Qt.QueuedConnection)
             self._signals_connected = True  # 标记信号已连接
 
@@ -447,8 +471,12 @@ class QThreadWithReturn(QObject):
                 timeout_thread.start()
 
             # 启动工作线程
-            work_thread = threading.Thread(target=run_worker, daemon=True)
-            work_thread.start()
+            self._python_thread = threading.Thread(
+                target=run_worker,
+                daemon=False,
+                name=self._thread_name,
+            )
+            self._python_thread.start()
 
     def result(self, timeout_ms: int = -1) -> Any:
         """获取任务执行结果。
@@ -457,7 +485,7 @@ class QThreadWithReturn(QObject):
         会自动处理 Qt 事件以避免界面冻结。
 
         Args:
-            timeout_ms: 等待超时时间（毫秒）。<=0 表示无限等待。
+            timeout_ms: 等待超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查。
 
         Returns:
             Any: 任务的返回值。
@@ -487,6 +515,12 @@ class QThreadWithReturn(QObject):
         # Improves concurrent result() access by avoiding polling
         # Check exception first to allow timeout errors to propagate correctly
         if self._is_finished:
+            app = QApplication.instance()
+            if app is not None and threading.current_thread() == threading.main_thread():
+                if self._use_qt_mode and self._thread is not None and self._thread.isRunning():
+                    self._thread.wait()
+                self._cleanup_timeout_timer()
+                app.processEvents()
             if self._exception:
                 raise self._exception
             if self._is_cancelled or self._is_force_stopped:
@@ -498,12 +532,12 @@ class QThreadWithReturn(QObject):
 
         # 如果没有Qt应用，使用事件等待机制
         if app is None:
-            wait_timeout = None
-            if timeout_ms > 0:
-                wait_timeout = timeout_ms / 1000.0  # 转换为秒
+            wait_timeout = None if timeout_ms < 0 else timeout_ms / 1000.0
             if wait_timeout is not None and not self._ensure_completion_event().wait(wait_timeout):
                 raise TimeoutError()
         else:
+            if timeout_ms == 0 and not self._is_finished:
+                raise TimeoutError()
             # STRESS TEST FIX: Hybrid approach for high concurrency
             # Check completion event first (faster), then poll with events
             while not self._is_finished and not self._ensure_completion_event().wait(0.001):
@@ -524,8 +558,11 @@ class QThreadWithReturn(QObject):
                 else:
                     time.sleep(0.050)  # 50ms (unchanged)
 
-                if timeout_ms > 0 and elapsed_ms > timeout_ms:
+                if timeout_ms >= 0 and elapsed_ms >= timeout_ms:
                     raise TimeoutError()
+
+        if app is not None and threading.current_thread() == threading.main_thread():
+            self._cleanup_timeout_timer()
 
         # Final state checks after wait
         # Check exception first to allow timeout errors to propagate correctly
@@ -534,17 +571,13 @@ class QThreadWithReturn(QObject):
         if self._is_cancelled or self._is_force_stopped:
             raise CancelledError()
 
-        # 确保线程完成后进行清理
-        if self._is_finished and not self._thread_really_finished:
-            self._on_thread_finished()
-
         return self._result
 
     def exception(self, timeout_ms: int = -1) -> Optional[BaseException]:
         """获取任务执行时抛出的异常。
 
         Args:
-            timeout_ms: 等待超时时间（毫秒）。<=0 表示无限等待。
+            timeout_ms: 等待超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查。
 
         Returns:
             Optional[BaseException]: 如果任务失败返回异常对象，成功返回 None。
@@ -585,9 +618,11 @@ class QThreadWithReturn(QObject):
         Returns:
             bool: 如果任务正在执行返回 True。
         """
-        if self._thread_really_finished or self._is_force_stopped:
+        if self._is_finished or self._thread_really_finished or self._is_force_stopped:
             return False
-        return self._thread is not None and self._thread.isRunning()
+        if self._use_qt_mode:
+            return self._thread is not None and self._thread.isRunning()
+        return self._python_thread is not None and self._python_thread.is_alive()
 
     def done(self) -> bool:
         """检查任务是否已完成。
@@ -603,13 +638,15 @@ class QThreadWithReturn(QObject):
         Returns:
             bool: 如果任务被取消返回 True。
         """
-        return self._is_cancelled
+        return self._is_cancelled or (
+            self._cancel_requested and self._terminal_exception_on_stop is None
+        )
 
     def wait(self, timeout_ms: int = -1, force_stop: bool = False) -> bool:
         """等待任务完成。
 
         Args:
-            timeout_ms: 超时时间（毫秒）。<=0 表示无限等待。
+            timeout_ms: 超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查。
             force_stop: 如果为 True，超时后强制终止线程；否则优雅退出。
 
         Returns:
@@ -634,8 +671,7 @@ class QThreadWithReturn(QObject):
         if not isinstance(timeout_ms, (int, float)):
             raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
 
-        # 转换为整数毫秒
-        if not self._thread:
+        if not self._started:
             return True
 
         # 如果线程已经完成，直接返回True
@@ -646,47 +682,39 @@ class QThreadWithReturn(QObject):
         if self._is_cancelled or self._is_force_stopped:
             return True
 
-        # 等待线程真正完成
-        # 改进：对于无限等待（<=0），使用更大的超时值，但不是无限大
-        wait_timeout = 60000 if timeout_ms <= 0 else max(1, timeout_ms)
-        # 使用Qt线程的wait方法，增加安全检查
-        try:
-            if self._thread and self._thread.isRunning():
-                result = self._thread.wait(wait_timeout)
-            else:
-                result = True  # 线程未运行或已结束
-        except Exception:
-            # 如果Qt wait失败，检查状态
-            result = (
-                    self._is_finished
-                    or self._thread_really_finished
-                    or not self._thread
-                    or not self._thread.isRunning()
-            )
+        if not self._use_qt_mode:
+            python_thread = self._python_thread
+            if python_thread is None:
+                return self._is_finished
+            if python_thread is threading.current_thread():
+                return self._is_finished
+            python_thread.join(None if timeout_ms < 0 else timeout_ms / 1000.0)
+            result = not python_thread.is_alive()
+        else:
+            try:
+                if self._thread and self._thread.isRunning():
+                    if timeout_ms < 0:
+                        result = self._thread.wait()
+                    else:
+                        result = self._thread.wait(max(0, int(timeout_ms)))
+                else:
+                    result = self._thread_really_finished or self._is_finished
+            except Exception:
+                result = self._is_finished or self._thread_really_finished
 
         # 如果等待超时但需要强制停止
-        if not result and force_stop and self._thread and self._thread.isRunning():
-            # 强制终止线程
-            with contextlib.suppress(Exception):
-                # 先尝试请求中断
-                self._thread.requestInterruption()
-                if self._worker:
-                    self._worker._should_stop = True
+        if not result and force_stop:
+            self.cancel(force_stop=True)
+            result = self._is_finished and (
+                self._thread_really_finished or not self.running()
+            )
 
-                # 等待短时间看是否响应中断
-                if self._thread.wait(100):
-                    result = True
-                else:
-                    # 强制终止
-                    self._thread.terminate()
-                    if self._thread.wait(1000):
-                        result = True
-                        self._is_force_stopped = True
-                        self._thread_really_finished = True
-                        self._cleanup_resources()
-        # 确保状态同步
-        if result:
-            self._thread_really_finished = True
+        if result and self._use_qt_mode and self._thread is not None:
+            self._thread_really_finished = not self._thread.isRunning()
+
+        app = QApplication.instance()
+        if result and app is not None and threading.current_thread() == threading.main_thread():
+            app.processEvents()
 
         return result
 
@@ -702,6 +730,17 @@ class QThreadWithReturn(QObject):
             # 过滤掉self参数（类方法的第一个参数）
             if params and params[0].name == "self":
                 params = params[1:]
+
+            required_keyword_only = [
+                p.name
+                for p in params
+                if p.kind == p.KEYWORD_ONLY and p.default is p.empty
+            ]
+            if required_keyword_only:
+                raise ValueError(
+                    f"{callback_name} has required keyword-only parameters: "
+                    + ", ".join(required_keyword_only)
+                )
 
             # 计算必需参数的数量（没有默认值的参数）
             required_param_count = len(
@@ -730,6 +769,73 @@ class QThreadWithReturn(QObject):
         except Exception as e:
             raise ValueError(f"Cannot inspect {callback_name} signature: {e}") from e
 
+    def _store_result_state(self, result: Any) -> bool:
+        """Atomically store a successful terminal result."""
+        self._mutex.lock()
+        try:
+            if self._is_finished:
+                return False
+            self._result = result
+            self._exception = None
+            self._is_finished = True
+            self._wait_condition.wakeAll()
+        finally:
+            self._mutex.unlock()
+        self._ensure_completion_event().set()
+        return True
+
+    def _store_exception_state(self, exception: BaseException) -> bool:
+        """Atomically store a failed terminal result, including BaseException."""
+        self._mutex.lock()
+        try:
+            if self._is_finished:
+                return False
+            self._exception = exception
+            self._is_finished = True
+            self._wait_condition.wakeAll()
+        finally:
+            self._mutex.unlock()
+        self._ensure_completion_event().set()
+        return True
+
+    def _store_stopped_state(self, force_stopped: bool = False) -> bool:
+        """Atomically publish cancellation after execution has really stopped."""
+        pending_exception = self._terminal_exception_on_stop
+        if pending_exception is not None:
+            return self._store_exception_state(pending_exception)
+
+        self._mutex.lock()
+        try:
+            if self._is_finished:
+                return False
+            self._is_cancelled = True
+            self._is_force_stopped = force_stopped
+            self._is_finished = True
+            self._wait_condition.wakeAll()
+        finally:
+            self._mutex.unlock()
+        self._ensure_completion_event().set()
+        return True
+
+    def _notify_completion(self) -> None:
+        """Publish terminal completion exactly once."""
+        with self._internal_callbacks_lock:
+            if self._completion_notified:
+                return
+            self._completion_notified = True
+            internal_callbacks = list(self._internal_done_callbacks)
+            self._internal_done_callbacks.clear()
+
+        if getattr(self, '_qobject_initialized', True):
+            with contextlib.suppress(Exception):
+                self.finished_signal.emit()
+
+        for callback in internal_callbacks:
+            try:
+                callback()
+            except Exception as e:
+                print(f"Error in internal completion callback: {e}", file=sys.stderr)
+
     def _on_finished(self, result: Any) -> None:
         """处理线程完成信号"""
         # STACK OVERFLOW FIX: Prevent recursive re-entry
@@ -750,13 +856,7 @@ class QThreadWithReturn(QObject):
 
     def _on_finished_impl(self, result: Any) -> None:
         """Internal implementation of _on_finished"""
-        self._mutex.lock()
-        try:
-            self._result = result
-            self._is_finished = True
-            self._wait_condition.wakeAll()
-        finally:
-            self._mutex.unlock()
+        self._store_result_state(result)
 
         # PYTEST-XDIST FIX: 只在 QObject 正确初始化时才发射信号
         if getattr(self, '_qobject_initialized', True):
@@ -764,56 +864,43 @@ class QThreadWithReturn(QObject):
                 # 发射有结果信号
                 self.result_ready_signal.emit(result)
 
-        # STRESS TEST FIX: Set completion event FIRST before any other operations
-        # This ensures concurrent result() calls can proceed immediately
-        self._ensure_completion_event().set()
-
         self._cleanup_timeout_timer()
 
-        # 请求线程退出
-        if self._thread:
-            self._thread.quit()
+        # Snapshot and mark the callback batch under one lock. A callback added
+        # after this point is dispatched exactly once by add_done_callback().
+        with self._callbacks_lock:
+            callbacks_copy = list(self._done_callbacks)
+            self._done_callbacks.clear()
+            self._done_callbacks_dispatched = True
+        for callback, callback_params in callbacks_copy:
+            self._schedule_done_callback(callback, result, callback_params)
 
-        # Fix #3: Fix non-Qt mode QTimer usage - check for Qt application before using QTimer
-        # STRESS TEST FIX: Execute callbacks with immediate event processing
-        # Execute all registered callbacks in order (standard library behavior)
-        if self._done_callbacks:
-            try:
-
-                app = QApplication.instance()
-                # Create a copy to avoid modification during iteration
-                with self._callbacks_lock:
-                    callbacks_copy = list(self._done_callbacks)
-                for callback, callback_params in callbacks_copy:
-                    if app is not None:
-                        # Qt mode: schedule in event loop
-                        QTimer.singleShot(
-                            0,
-                            lambda r=result,
-                                   cb=callback,
-                                   cp=callback_params: self._execute_callback_safely(
-                                cb, r, cp, "done_callback"
-                            ),
-                        )
-                        # STACK OVERFLOW FIX: REMOVED app.processEvents() call
-                        # Explicit processEvents() causes cascading recursion across multiple instances:
-                        # Instance A: processEvents() → triggers Instance B: _on_finished() → processEvents() → ...
-                        # Qt's event loop will naturally process these callbacks without explicit forcing.
-                    else:
-                        # Non-Qt mode: execute directly
-                        self._execute_callback_safely(
-                            callback, result, callback_params, "done_callback"
-                        )
-            except Exception as e:
-                print(f"Error scheduling done callbacks: {e}", file=sys.stderr)
-
-        # 发射任务完成信号
-        self.finished_signal.emit()
+        self._notify_completion()
 
         # STACK OVERFLOW FIX: REMOVED app.processEvents() call
         # Explicit processEvents() causes cascading recursion across multiple instances:
         # Instance A: processEvents() → triggers Instance B: _on_finished() → processEvents() → ...
         # Qt's event loop will naturally process these callbacks without explicit forcing.
+
+    def _schedule_done_callback(
+            self, callback: Callable, result: Any, param_count: int
+    ) -> None:
+        """Schedule one successful callback in the selected backend."""
+        app = QApplication.instance()
+        if (
+                app is not None
+                and self._use_qt_mode
+                and threading.current_thread() == threading.main_thread()
+        ):
+            QTimer.singleShot(
+                0,
+                lambda r=result, cb=callback, cp=param_count:
+                self._execute_callback_safely(cb, r, cp, "done_callback"),
+            )
+        else:
+            self._execute_callback_safely(
+                callback, result, param_count, "done_callback"
+            )
 
     def _execute_callback_safely(
             self, callback: Callable, result: Any, param_count: int, callback_name: str
@@ -847,7 +934,7 @@ class QThreadWithReturn(QObject):
         except Exception as e:
             print(f"Error executing done callbacks: {e}", file=sys.stderr)
 
-    def _on_error(self, exception: Exception) -> None:
+    def _on_error(self, exception: BaseException) -> None:
         """处理线程错误信号"""
         # STACK OVERFLOW FIX: Prevent recursive re-entry
         # Same as _on_finished() - prevent recursion from processEvents()
@@ -864,61 +951,45 @@ class QThreadWithReturn(QObject):
         finally:
             self._in_on_error = False
 
-    def _on_error_impl(self, exception: Exception) -> None:
+    def _on_error_impl(self, exception: BaseException) -> None:
         """Internal implementation of _on_error"""
-        self._mutex.lock()
-        try:
-            self._exception = exception
-            self._is_finished = True
-            self._wait_condition.wakeAll()
-        finally:
-            self._mutex.unlock()
-
-        # 设置完成事件（备用同步机制）
-        self._ensure_completion_event().set()
+        self._store_exception_state(exception)
 
         self._cleanup_timeout_timer()
 
-        # 请求线程退出
-        if self._thread:
-            self._thread.quit()
+        with self._callbacks_lock:
+            callbacks_copy = list(self._failure_callbacks)
+            self._failure_callbacks.clear()
+            self._failure_callbacks_dispatched = True
+        for callback, callback_params in callbacks_copy:
+            self._schedule_failure_callback(callback, exception, callback_params)
 
-        # Fix #3: Fix non-Qt mode QTimer usage - check for Qt application before using QTimer
-        # Execute all registered failure callbacks in order (standard library behavior)
-        if self._failure_callbacks:
-            try:
-
-                app = QApplication.instance()
-                # Create a copy to avoid modification during iteration
-                with self._callbacks_lock:
-                    callbacks_copy = list(self._failure_callbacks)
-                for callback, callback_params in callbacks_copy:
-                    if app is not None:
-                        # Qt mode: schedule in event loop
-                        QTimer.singleShot(
-                            0,
-                            lambda exc=exception,
-                                   cb=callback,
-                                   cp=callback_params: self._execute_failure_callback_safely(
-                                cb, exc, cp
-                            ),
-                        )
-                    else:
-                        # Non-Qt mode: execute directly
-                        self._execute_failure_callback_safely(
-                            callback, exception, callback_params
-                        )
-            except Exception as e:
-                print(f"Error scheduling failure callbacks: {e}", file=sys.stderr)
-
-        # COUNTER LOCK FIX: Emit finished_signal for failed tasks too
-        # Pool completion handler needs to be called regardless of success/failure
-        self.finished_signal.emit()
+        self._notify_completion()
 
         # STACK OVERFLOW FIX: REMOVED app.processEvents() call
         # Same reasoning as in _on_finished_impl: explicit processEvents() creates
         # cascading cross-instance recursion under high load (1000+ concurrent tasks).
         # Qt's event loop will naturally process these callbacks.
+
+    def _schedule_failure_callback(
+            self, callback: Callable, exception: BaseException, param_count: int
+    ) -> None:
+        """Schedule one failure callback in the selected backend."""
+        app = QApplication.instance()
+        if (
+                app is not None
+                and self._use_qt_mode
+                and threading.current_thread() == threading.main_thread()
+        ):
+            QTimer.singleShot(
+                0,
+                lambda exc=exception, cb=callback, cp=param_count:
+                self._execute_failure_callback_safely(cb, exc, cp),
+            )
+        else:
+            self._execute_failure_callback_safely(
+                callback, exception, param_count
+            )
 
     def _execute_failure_callback(self, exception: Exception) -> None:
         """在主线程中执行失败回调"""
@@ -954,9 +1025,37 @@ class QThreadWithReturn(QObject):
         except Exception as e:
             print(f"Error in failure callback: {e}", file=sys.stderr)
 
+    def _on_stopped(self) -> None:
+        """Publish a cooperative or forced stop after the callable has exited."""
+        if self._completion_notified:
+            return
+        self._store_stopped_state(force_stopped=self._is_force_stopped)
+        self._cleanup_timeout_timer()
+
+        # A timeout is a failure, while an explicit cancellation intentionally
+        # does not invoke success/failure callbacks.
+        with self._callbacks_lock:
+            callbacks_copy = list(self._failure_callbacks)
+            self._failure_callbacks.clear()
+            self._failure_callbacks_dispatched = True
+            self._done_callbacks_dispatched = True
+        if self._exception is not None:
+            for callback, callback_params in callbacks_copy:
+                self._schedule_failure_callback(
+                    callback, self._exception, callback_params
+                )
+
+        self._notify_completion()
+
     def _on_thread_finished(self) -> None:
         """处理线程真正完成的信号 - SECURITY HARDENED"""
         self._thread_really_finished = True
+
+        # Forced termination may prevent the worker from emitting its stopped
+        # signal. Finalize a requested cancellation only after Qt confirms the
+        # thread has actually exited.
+        if self._cancel_requested and not self._is_finished:
+            self._on_stopped()
 
         # CRITICAL FIX: Defer signal disconnection to allow queued _on_finished() to execute
         # The issue: _on_thread_finished() is called first, disconnecting worker signals
@@ -964,7 +1063,7 @@ class QThreadWithReturn(QObject):
         # Solution: Use QTimer to defer cleanup, ensuring _on_finished() executes first.
 
         app = QApplication.instance()
-        if app is not None:
+        if app is not None and self._use_qt_mode:
             # Defer cleanup by 50ms to ensure queued _on_finished() AND callbacks complete
             # This is safe because the thread has already finished
             # Need enough time for: _on_finished() → callback scheduling → callback execution
@@ -1005,6 +1104,8 @@ class QThreadWithReturn(QObject):
                         self._worker._finished_signal.disconnect()
                     with contextlib.suppress(RuntimeError, TypeError):
                         self._worker._error_signal.disconnect()
+                    with contextlib.suppress(RuntimeError, TypeError):
+                        self._worker._stopped_signal.disconnect()
             # 清理worker的父级回调引用
             if hasattr(self._worker, "_parent_result_callback"):
                 self._worker._parent_result_callback = None
@@ -1035,30 +1136,36 @@ class QThreadWithReturn(QObject):
 
     def _on_timeout(self) -> None:
         """处理超时 - 触发 TimeoutError 异常"""
-        # 检查线程是否已完成或取消，避免重复处理
-        if self._is_finished or self._is_cancelled or self._is_force_stopped:
-            return
+        # Atomically arbitrate timeout and explicit cancellation so one cannot
+        # overwrite the other's terminal outcome.
+        with self._cancel_lock:
+            if (
+                    self._is_finished
+                    or self._is_cancelled
+                    or self._is_force_stopped
+                    or self._cancel_requested
+            ):
+                return
+            self._terminal_exception_on_stop = TimeoutError(
+                "Thread execution timed out"
+            )
+            self._cancel_requested = True
+        if self._worker:
+            self._worker._should_stop = True
 
-        # 创建 TimeoutError 异常
-        timeout_error = TimeoutError("Thread execution timed out")
-
-        # 通过错误处理路径触发失败回调
-        # 不设置 _is_force_stopped，因为这会阻止回调执行
-        self._on_error(timeout_error)
-
-        # 强制停止线程（超时后的清理）
-        if self._thread and self._thread.isRunning():
+        if self._use_qt_mode and self._thread and self._thread.isRunning():
             with contextlib.suppress(Exception):
-                # 先尝试请求中断
                 self._thread.requestInterruption()
-                if self._worker:
-                    self._worker._should_stop = True
-
-                # 等待短时间看是否响应中断
-                if not self._thread.wait(100):
-                    # 强制终止
+                stopped = self._thread.wait(100)
+                if not stopped:
                     self._thread.terminate()
-                    self._thread.wait(1000)
+                    stopped = self._thread.wait(1000)
+                if stopped:
+                    self._on_stopped()
+                    self._on_thread_finished()
+        # A Python thread cannot be killed safely. Its worker observes
+        # _should_stop after the callable returns and publishes TimeoutError
+        # then, avoiding a false terminal state while code is still executing.
 
     def _call_callback_with_result(
             self, callback: Callable, result: Any, param_count: int, callback_name: str
@@ -1194,6 +1301,14 @@ class QThreadWithReturn(QObject):
                     self._worker._parent_result_callback = None
                 if hasattr(self._worker, "_parent_error_callback"):
                     self._worker._parent_error_callback = None
+                for callback_name in (
+                        "_parent_stopped_callback",
+                        "_parent_state_result_callback",
+                        "_parent_state_error_callback",
+                        "_parent_state_stopped_callback",
+                ):
+                    if hasattr(self._worker, callback_name):
+                        setattr(self._worker, callback_name, None)
 
             # 5. 断开 thread 信号
             if hasattr(self, "_thread") and self._thread is not None and self._signals_connected:
@@ -1224,6 +1339,7 @@ class QThreadWithReturn(QObject):
             # 8. 清除 Python 引用
             self._worker = None
             self._thread = None
+            self._python_thread = None
 
             # 9. 清除回调引用（只在 force_stop 时）
             # CRITICAL: Do NOT clear callbacks here during normal completion!
@@ -1243,7 +1359,8 @@ class QThreadWithReturn(QObject):
         """内部工作类"""
 
         _finished_signal = Signal(object)
-        _error_signal = Signal(Exception)
+        _error_signal = Signal(object)
+        _stopped_signal = Signal()
 
         def __init__(
                 self,
@@ -1276,39 +1393,54 @@ class QThreadWithReturn(QObject):
 
         def _run(self) -> None:
             """执行工作函数"""
+            use_signals = getattr(self, "_use_qt_signals", False)
             try:
 
                 if self._thread_name:
                     QThread.currentThread().setObjectName(self._thread_name)
 
                 if self._should_stop:
+                    if use_signals:
+                        self._parent_state_stopped_callback()
+                        self._stopped_signal.emit()
+                    else:
+                        self._direct_stopped_callback()
                     return
 
                 if self._initializer:
-                    with contextlib.suppress(Exception):
-                        self._initializer(*self._initargs)
+                    self._initializer(*self._initargs)
                 result = self._func(*self._args, **self._kwargs)
-                if not self._should_stop:
-                    # 检查是否有Qt应用且QObject正确初始化，决定使用信号还是直接调用
-                    # PYTEST-XDIST FIX: 如果 _qobject_initialized 为 False，则使用直接回调
-                    app = QApplication.instance()
-                    use_signals = app is not None and getattr(self, '_qobject_initialized', True)
+                if self._should_stop:
                     if use_signals:
-                        self._finished_signal.emit(result)
+                        self._parent_state_stopped_callback()
+                        self._stopped_signal.emit()
                     else:
-                        # 没有Qt应用或QObject未初始化时，直接调用父对象的方法
-                        self._direct_result_callback(result)
-            except Exception as e:
-                if not self._should_stop:
-                    # 检查是否有Qt应用且QObject正确初始化，决定使用信号还是直接调用
-                    # PYTEST-XDIST FIX: 如果 _qobject_initialized 为 False，则使用直接回调
-                    app = QApplication.instance()
-                    use_signals = app is not None and getattr(self, '_qobject_initialized', True)
+                        self._direct_stopped_callback()
+                elif use_signals:
+                    # Store terminal state in the worker thread before the UI
+                    # notification is queued. This makes wait()/result()
+                    # independent from main-thread event processing.
+                    self._parent_state_result_callback(result)
+                    self._finished_signal.emit(result)
+                else:
+                    self._direct_result_callback(result)
+            except BaseException as e:
+                if self._should_stop:
                     if use_signals:
-                        self._error_signal.emit(e)
+                        self._parent_state_stopped_callback()
+                        self._stopped_signal.emit()
                     else:
-                        # 没有Qt应用或QObject未初始化时，直接调用父对象的方法
-                        self._direct_error_callback(e)
+                        self._direct_stopped_callback()
+                elif use_signals:
+                    self._parent_state_error_callback(e)
+                    self._error_signal.emit(e)
+                else:
+                    self._direct_error_callback(e)
+            finally:
+                if use_signals:
+                    # Quit from the actual worker thread; do not depend on a
+                    # queued main-thread slot to stop the QThread event loop.
+                    QThread.currentThread().quit()
 
         def _direct_result_callback(self, result):
             """直接结果回调（无Qt应用时使用）"""
@@ -1321,6 +1453,11 @@ class QThreadWithReturn(QObject):
             # 这个方法由父类设置
             if hasattr(self, "_parent_error_callback"):
                 self._parent_error_callback(exception)
+
+        def _direct_stopped_callback(self):
+            """Direct cancellation callback used by the standard backend."""
+            if hasattr(self, "_parent_stopped_callback"):
+                self._parent_stopped_callback()
 
     def _set_running_state(self) -> None:
         """设置为运行状态（用于 QThreadPoolExecutor）"""

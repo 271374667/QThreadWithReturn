@@ -1,11 +1,11 @@
 ---
 title: QThreadPoolExecutor
-description: 线程池执行器，API 兼容 concurrent.futures.ThreadPoolExecutor
+description: 面向 PySide6 的线程池执行器，提供相近的 Future 风格接口
 ---
 
 # QThreadPoolExecutor
 
-`QThreadPoolExecutor` 是一个 PySide6 线程池执行器，提供与 `concurrent.futures.ThreadPoolExecutor` 兼容的 API，用于管理和执行多个并发任务。
+`QThreadPoolExecutor` 是一个 PySide6 线程池执行器，提供与 `concurrent.futures.ThreadPoolExecutor` 相近的 Future 风格接口，并额外支持 Qt 回调、失败回调和显式强停。
 
 ## 类概述
 
@@ -16,7 +16,7 @@ class QThreadPoolExecutor:
 
 ### 主要特性
 
-- **API 兼容**：与 `concurrent.futures.ThreadPoolExecutor` 完全兼容
+- **Future 风格接口**：方法命名接近 `concurrent.futures`，但回调参数和时间单位有本库约定
 - **自动管理**：自动管理线程池大小和任务调度
 - **回调机制**：支持池级别完成回调和任务级别失败回调
 - **线程命名**：支持线程命名和初始化器
@@ -131,10 +131,10 @@ results = [f.result() for f in futures]
 ```python
 def shutdown(
     self,
-    force_stop: bool = False,
+    wait: bool = False,
     *,
     cancel_futures: bool = False,
-    wait: bool = False,
+    force_stop: bool = False,
 ) -> None
 ```
 
@@ -144,20 +144,20 @@ def shutdown(
 
 | 参数             | 类型   | 默认值  | 描述                                              |
 | ---------------- | ------ | ------- | ------------------------------------------------- |
-| `force_stop`     | `bool` | `False` | 如果为 `True`，立即强制终止所有任务（最高优先级） |
-| `cancel_futures` | `bool` | `False` | 如果为 `True`，取消所有待处理的任务               |
 | `wait`           | `bool` | `False` | 如果为 `True`，阻塞直到任务完成（会发出警告）     |
+| `cancel_futures` | `bool` | `False` | 如果为 `True`，取消所有待处理的任务               |
+| `force_stop`     | `bool` | `False` | 尝试停止所有已启动任务；不保证正在运行的 Python 调用立即停止 |
 
 #### 优先级说明
 
-1. `force_stop=True`：最高优先级，立即强制停止所有任务并触发回调，忽略其他参数
-2. `cancel_futures=True`：取消待处理任务，等待活跃任务完成（如果 `wait=True`）
+1. `force_stop=True`：尝试停止活跃任务，并取消待处理任务
+2. `cancel_futures=True`：取消待处理任务，活跃任务继续完成
 3. `wait=True`：阻塞直到所有任务完成（会发出警告）
 
 #### 注意事项
 
 - `shutdown` 后不能再提交新任务
-- `force_stop=True` 会立即标记所有任务为完成并触发池级别回调
+- `force_stop=True` 不会在线程真实退出前标记任务完成
 - `wait=True` 会发出警告，因为可能导致 UI 无响应
 - 池级别完成回调会在所有任务完成后自动触发
 
@@ -195,7 +195,7 @@ def add_done_callback(self, callback: Callable) -> None
 
 #### 说明
 
-回调函数会在主线程中执行（如果存在 Qt 应用），在以下情况触发：
+Qt 后端回调会在主线程中执行；标准后端回调在完成线程中执行，在以下情况触发：
 - 所有活跃任务已完成
 - 所有待处理任务已处理
 
@@ -232,7 +232,7 @@ def add_failure_callback(self, callback: Callable) -> None
 
 #### 说明
 
-回调函数会在主线程中执行（如果存在 Qt 应用），对每个失败的任务调用一次。可以注册多个回调。
+Qt 后端回调会在主线程中执行；标准后端回调在完成线程中执行，对每个失败的任务调用一次。可以注册多个回调。
 
 支持无参数和单参数两种签名。
 
@@ -268,7 +268,7 @@ def as_completed(
 | 参数         | 类型                            | 默认值 | 描述                               |
 | ------------ | ------------------------------- | ------ | ---------------------------------- |
 | `fs`         | `Iterable["QThreadWithReturn"]` | 必需   | QThreadWithReturn 对象的可迭代集合 |
-| `timeout_ms` | `int`                           | `-1`   | 等待的最大毫秒数。`<=0` 表示无超时 |
+| `timeout_ms` | `int`                           | `-1`   | 等待的最大毫秒数。`<0` 表示无超时，`0` 表示立即检查 |
 
 #### 返回值
 
@@ -513,6 +513,6 @@ future.add_failure_callback(lambda e: handle_task_error(e, future))
 1. **GUI 应用**：避免使用 `with` 语句，因为它会阻塞 UI
 2. **线程池大小**：根据任务类型（CPU 密集型 vs I/O 密集型）合理设置
 3. **错误处理**：始终添加失败回调来处理异常
-4. **资源清理**：在应用退出时调用 `shutdown(force_stop=True)`
+4. **资源清理**：优先调用 `shutdown(wait=True)`；只有无法等待时才显式使用 `force_stop=True`
 5. **回调顺序**：多个回调按注册顺序执行
 6. **内存管理**：库会自动管理内存，但建议在适当时机调用 `shutdown()`

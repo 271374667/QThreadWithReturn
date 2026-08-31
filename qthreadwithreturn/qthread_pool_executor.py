@@ -1,10 +1,12 @@
 import contextlib
 import inspect
 import os
+import queue
 import sys
 import threading
 import time
 import warnings
+from collections import deque
 from concurrent.futures import CancelledError, TimeoutError
 from typing import Callable, Optional, Iterable, Iterator, Set, Tuple
 
@@ -17,8 +19,8 @@ from qthreadwithreturn.qthread_with_return import QThreadWithReturn
 class QThreadPoolExecutor:
     """PySide6 线程池执行器。
 
-    提供与 concurrent.futures.ThreadPoolExecutor 兼容的 API，
-    用于管理和执行多个并发任务。
+    提供与 concurrent.futures.ThreadPoolExecutor 相近的 Future 风格 API，
+    并保留 Qt 回调、失败回调和显式强停等扩展，用于管理多个并发任务。
 
     主要特性:
         - 自动管理线程池大小
@@ -78,24 +80,30 @@ class QThreadPoolExecutor:
             ...     initargs=("Test",)
             ... )
         """
-        self._max_workers = max_workers or min(
-            (os.cpu_count() or 1) * 2, 32
-        )  # 限制最大线程数避免资源耗尽
-        if self._max_workers <= 0:
-            raise ValueError("max_workers must be greater than 0")
+        if max_workers is None:
+            self._max_workers = min((os.cpu_count() or 1) * 2, 32)
+        else:
+            if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+                raise TypeError("max_workers must be an integer")
+            if max_workers <= 0:
+                raise ValueError("max_workers must be greater than 0")
+            self._max_workers = max_workers
         self._thread_name_prefix = thread_name_prefix
         self._initializer = initializer
         self._initargs = initargs
         self._shutdown = False
-        self._shutdown_lock = threading.Lock()
-        # COUNTER LOCK FIX: Add dedicated lock for atomic counter operations
-        # This fixes the counter desynchronization bug when multiple tasks complete simultaneously
-        self._counter_lock = threading.Lock()
+        # All scheduling state is protected by one re-entrant lock. Keeping the
+        # legacy attribute names as aliases avoids two-lock ordering races and
+        # preserves compatibility for diagnostics/tests.
+        self._pool_lock = threading.RLock()
+        self._shutdown_lock = self._pool_lock
+        self._counter_lock = self._pool_lock
         self._active_futures: Set[QThreadWithReturn] = set()
-        self._pending_tasks: list = []
+        self._pending_tasks = deque()
         self._running_workers: int = 0
         self._thread_counter = 0
         self._waiting_for_shutdown = False  # Track if shutdown(wait=True) is in progress
+        self._stop_scheduling = False
 
         # Callback management
         self._done_callbacks: list[Callable] = []
@@ -163,168 +171,105 @@ class QThreadPoolExecutor:
                 thread_name=thread_name,
                 **kwargs,
             )
+            if self._done_callbacks_executed:
+                # A new submission starts a new work batch.
+                self._done_callbacks_executed = False
             self._pending_tasks.append(future)
             self._try_start_tasks()
             return future
 
     def _try_start_tasks(self):
-        # COUNTER LOCK FIX: Check capacity atomically to prevent race conditions
-        # SHUTDOWN FIX: Allow starting pending tasks during shutdown (unless cancelled)
-        # Standard ThreadPoolExecutor behavior: pending tasks execute unless cancel_futures=True
+        with self._pool_lock:
+            if self._stop_scheduling:
+                return
+            if not self._self_reference and (self._active_futures or self._pending_tasks):
+                self._self_reference = self
 
-        # DEADLOCK FIX: Don't start new tasks during shutdown(wait=True)
-        # If shutdown(wait=True) is waiting for tasks to complete, starting new tasks
-        # creates an infinite loop where the wait never completes
-        if self._waiting_for_shutdown:
-            return
+            while self._pending_tasks and self._running_workers < self._max_workers:
+                future = self._pending_tasks.popleft()
+                if future.done():
+                    continue
 
-        # GC BUG FIX: Keep pool alive while there's work to do
-        # Set self-reference when pool has active or pending work to prevent premature GC
-        # This is critical when pool is a local variable in GUI event handlers
-        if not self._self_reference and (self._active_futures or self._pending_tasks):
-            self._self_reference = self
+                self._running_workers += 1
+                self._active_futures.add(future)
+                strong_self = self
 
-        while self._pending_tasks:
-            can_start = False
-            with self._counter_lock:
-                if self._running_workers < self._max_workers:
-                    can_start = True
-                    # Pre-increment counter to reserve slot
-                    # This prevents race where multiple threads try to start tasks simultaneously
-                    self._running_workers += 1
+                def make_safe_on_finished(fut):
+                    def safe_on_finished():
+                        with strong_self._pool_lock:
+                            if fut not in strong_self._active_futures:
+                                return
+                            strong_self._active_futures.remove(fut)
+                            strong_self._running_workers -= 1
 
-            if not can_start:
-                break  # Pool is full, stop trying
-
-            # Pop task AFTER we've reserved a slot
-            future = self._pending_tasks.pop(0)
-
-            # GC BUG FIX: Use strong reference to keep pool alive until all tasks complete
-            # The circular reference (pool → future → signal → closure → pool) is properly
-            # broken by signal disconnection (line 220) and future removal (line 214).
-            # Using weak reference causes pool to be GC'd when it's a local variable,
-            # preventing pending tasks from being scheduled after active tasks complete.
-            # This matches the behavior of concurrent.futures.ThreadPoolExecutor.
-            strong_self = self  # Strong reference to pool
-
-            def make_safe_on_finished(fut):
-                def safe_on_finished():
-                    # strong_self is always valid because pool is kept alive
-                    try:
-                        # COUNTER LOCK FIX: Use dedicated lock for atomic counter operations
-                        # This prevents race conditions when multiple tasks complete simultaneously
-                        with strong_self._counter_lock:
-                            strong_self._running_workers = max(
-                                0, strong_self._running_workers - 1
-                            )
-                            strong_self._active_futures.discard(fut)
-
-                        # NEW: Check for task failure and call failure callbacks
                         try:
                             exc = fut.exception()
                             if exc is not None:
                                 strong_self._call_failure_callbacks(exc)
                         except CancelledError:
-                            # Task was cancelled, not a failure
                             pass
-                        except Exception as e:
-                            # Ignore exceptions from exception() call itself
+                        except BaseException:
+                            # The future already owns the exception; failure
+                            # callback dispatch must never break pool accounting.
                             pass
 
-                        # MEMORY LEAK FIX: Disconnect signal immediately after completion
-                        # This breaks the circular reference: future → signal → closure → pool
-                        with contextlib.suppress(RuntimeError, TypeError):
-                            if hasattr(fut, "_pool_connection"):
-                                fut.finished_signal.disconnect(fut._pool_connection)
-                                del fut._pool_connection
-                            if hasattr(fut, "_pool_managed"):
-                                del fut._pool_managed
+                        fut._remove_internal_done_callback(safe_on_finished)
+                        with contextlib.suppress(AttributeError):
+                            del fut._pool_connection
+                        with contextlib.suppress(AttributeError):
+                            del fut._pool_managed
 
-                        # NEW: Check if pool is complete and call done callbacks
+                        strong_self._try_start_tasks()
                         if strong_self._is_pool_complete():
                             strong_self._execute_done_callbacks()
 
-                        # SHUTDOWN FIX: Start pending tasks even during shutdown
-                        # Standard ThreadPoolExecutor behavior: pending tasks execute unless cancel_futures=True
-                        # The check for shutdown is now inside _try_start_tasks (it checks if tasks were cancelled)
-                        strong_self._try_start_tasks()
-                    except Exception as e:
-                        # COUNTER LOCK FIX: Emergency counter correction with lock protection
-                        print(
-                            f"Warning: Error in task completion handler: {e}",
-                            file=sys.stderr,
-                        )
-                        with contextlib.suppress(Exception):
-                            with strong_self._counter_lock:
-                                strong_self._running_workers = max(
-                                    0, strong_self._running_workers - 1
-                                )
+                    return safe_on_finished
 
-                return safe_on_finished
-
-            try:
-                # Connect signal
-                connection = future.finished_signal.connect(
-                    make_safe_on_finished(future)
-                )
+                connection = make_safe_on_finished(future)
                 future._pool_connection = connection
-                # COUNTER LOCK FIX: Mark as pool-managed to prevent cleanup from disconnecting
                 future._pool_managed = True
+                future._add_internal_done_callback(connection)
 
-                # Add to active set
-                with self._counter_lock:
-                    self._active_futures.add(future)
-
-                # Start thread LAST
-                future.start()
-
-            except Exception as e:
-                # STRESS TEST FIX: Rollback on failure
-                # PYTEST-XDIST FIX: 避免在异常处理中使用 print()，因为它可能触发递归
-                with contextlib.suppress(Exception):
-                    # Disconnect signal if connected
-                    if hasattr(future, "_pool_connection"):
-                        with contextlib.suppress(RuntimeError, TypeError):
-                            future.finished_signal.disconnect(future._pool_connection)
-                            del future._pool_connection
-                    # COUNTER LOCK FIX: Rollback state with lock protection
-                    with self._counter_lock:
-                        self._active_futures.discard(future)
-                        self._running_workers = max(0, self._running_workers - 1)
-
-                    # Re-add to pending (retry once)
-                    self._pending_tasks.insert(0, future)
-                break  # Stop after error
+                try:
+                    future.start()
+                except BaseException as exc:
+                    # Publish a terminal failure. The internal callback performs
+                    # the same accounting as every other completion path.
+                    future._store_exception_state(exc)
+                    future._notify_completion()
+                    break
 
     def shutdown(
             self,
-            force_stop: bool = False,
+            wait: bool = False,
             *,
             cancel_futures: bool = False,
-            wait: bool = False,
+            force_stop: bool = False,
     ) -> None:
         """关闭线程池。
 
         Args:
-            force_stop: 如果为 True，立即强制终止所有任务（最高优先级），忽略其他参数。
+            wait: 如果为 True，阻塞直到任务完成。与
+                ``concurrent.futures.ThreadPoolExecutor.shutdown`` 一致。
             cancel_futures: 如果为 True，取消所有待处理的任务。
-            wait: 如果为 True，阻塞直到任务完成。会发出警告，因为可能导致UI冻结。
+            force_stop: 如果为 True，尝试停止所有已启动任务。此选项是本库扩展，
+                不能保证正在运行的 Python 调用立即停止。
 
         优先级说明:
-            1. force_stop=True: 最高优先级，立即强制停止所有任务并触发回调，忽略其他参数
-            2. cancel_futures=True: 取消待处理任务，等待活跃任务完成（如果wait=True）
-            3. wait=True: 阻塞直到所有任务完成（会发出警告）
+            1. force_stop=True: 尝试停止活跃任务，并取消待处理任务。
+            2. cancel_futures=True: 取消待处理任务，活跃任务继续完成。
+            3. wait=True: 阻塞直到所有任务完成（会发出警告）。
 
         Note:
             - shutdown 后不能再提交新任务
-            - force_stop=True 会立即标记所有任务为完成并触发池级别回调
+            - force_stop=True 不会在真实线程退出前标记任务完成
             - wait=True 会发出警告，因为可能导致UI无响应
             - 池级别完成回调会在所有任务完成后自动触发
 
         Example:
             >>> pool = QThreadPoolExecutor(max_workers=2)
             >>> # 提交一些任务...
-            >>> pool.shutdown(force_stop=True)  # 立即强制停止所有任务
+            >>> pool.shutdown(force_stop=True)  # 尝试停止所有任务
             ...
             >>> # 取消待处理任务，等待活跃任务
             >>> pool.shutdown(cancel_futures=True, wait=True)
@@ -333,118 +278,6 @@ class QThreadPoolExecutor:
             >>> pool.shutdown()  # 不阻塞主线程
         """
 
-        # PRIORITY 1: force_stop 最高优先级路径 - 改进版
-        if force_stop:
-            # 发出 wait 警告（如果设置了 wait=True）
-            if wait:
-                warnings.warn(
-                    "Setting wait=True will block until all tasks complete, "
-                    "which may cause UI freezing and application unresponsiveness.",
-                    UserWarning,
-                    stacklevel=2
-                )
-
-            # 标记池为已关闭
-            with self._shutdown_lock:
-                self._shutdown = True
-                # 收集所有任务（pending + active）
-                all_tasks = list(self._pending_tasks) + list(self._active_futures)
-                # 立即清空任务列表
-                self._pending_tasks.clear()
-                self._active_futures.clear()
-
-            # 对每个任务进行分阶段强制停止处理
-            for future in all_tasks:
-                try:
-                    # 第一阶段：请求中断（给线程优雅退出的机会）
-                    if future._thread and future._thread.isRunning():
-                        future._thread.requestInterruption()
-                        if hasattr(future, '_worker') and future._worker:
-                            future._worker._should_stop = True
-
-                        # 短暂等待（100ms）
-                        if future._thread.wait(100):
-                            # 优雅退出成功
-                            with contextlib.suppress(Exception):
-                                future._mutex.lock()
-                                try:
-                                    if not future._is_finished:
-                                        future._is_finished = True
-                                        future._is_force_stopped = True
-                                        future._wait_condition.wakeAll()
-                                finally:
-                                    future._mutex.unlock()
-                            continue
-
-                        # 第二阶段：quit（半优雅退出）
-                        future._thread.quit()
-                        if future._thread.wait(200):
-                            # 半优雅退出成功
-                            with contextlib.suppress(Exception):
-                                future._mutex.lock()
-                                try:
-                                    if not future._is_finished:
-                                        future._is_finished = True
-                                        future._is_force_stopped = True
-                                        future._wait_condition.wakeAll()
-                                finally:
-                                    future._mutex.unlock()
-                            continue
-
-                        # 第三阶段：terminate（最后手段）
-                        with contextlib.suppress(Exception):
-                            future._thread.terminate()
-                            # 关键：等待足够长时间确保线程真正终止
-                            future._thread.wait(2000)
-
-                    # 安全地标记状态（所有退出路径都执行）
-                    with contextlib.suppress(Exception):
-                        future._mutex.lock()
-                        try:
-                            if not future._is_finished:
-                                future._is_finished = True
-                                future._is_force_stopped = True
-                                future._wait_condition.wakeAll()
-                        finally:
-                            future._mutex.unlock()
-
-                    # 断开池管理的信号连接（防止访问已销毁对象）
-                    with contextlib.suppress(Exception):
-                        if hasattr(future, "_pool_connection"):
-                            future.finished_signal.disconnect(future._pool_connection)
-                            del future._pool_connection
-                        if hasattr(future, "_pool_managed"):
-                            del future._pool_managed
-
-                    # 等待 Qt 事件循环处理信号断开
-                    app = QApplication.instance()
-                    if app is not None:
-                        app.processEvents()
-
-                except Exception as e:
-                    print(f"Error force-stopping task: {e}", file=sys.stderr)
-
-            # 统一处理 Qt 事件和回调
-            app = QApplication.instance()
-            if app is not None:
-                # 多次处理事件，确保所有 deleteLater 和信号完成
-                for _ in range(10):
-                    app.processEvents()
-                    time.sleep(0.01)  # 10ms
-
-                # 最终处理确保回调完成
-                time.sleep(0.05)  # 50ms
-                app.processEvents()
-
-            # 检查并调用池级别完成回调
-            if self._is_pool_complete():
-                self._execute_done_callbacks()
-
-            # force_stop 立即返回，不管其他参数
-            return
-
-        # PRIORITY 2: 标准路径 - cancel_futures 和 wait
-        # 发出 wait 警告
         if wait:
             warnings.warn(
                 "Setting wait=True will block until all tasks complete, "
@@ -453,96 +286,50 @@ class QThreadPoolExecutor:
                 stacklevel=2
             )
 
-        # 标准关闭逻辑
-        already_shutdown = False
-        with self._shutdown_lock:
-            if self._shutdown:
-                already_shutdown = True
-            else:
-                self._shutdown = True
+        with self._pool_lock:
+            self._shutdown = True
 
-            # 取消待处理任务（如果 cancel_futures=True）
-            if not already_shutdown and cancel_futures:
-                pending_copy = list(self._pending_tasks)
-                for future in pending_copy:
-                    with contextlib.suppress(Exception):
-                        future.cancel(force_stop=False)
+            pending_to_cancel = []
+            if force_stop or cancel_futures:
+                self._stop_scheduling = True
+                pending_to_cancel = list(self._pending_tasks)
                 self._pending_tasks.clear()
+            active_to_stop = list(self._active_futures) if force_stop else []
 
-            # 复制活跃任务列表
-            active_copy = list(self._active_futures)
+        for future in pending_to_cancel:
+            with contextlib.suppress(Exception):
+                future.cancel(force_stop=False)
 
-        # 如果 wait=True，等待所有任务完成（包括新启动的任务）
+        for future in active_to_stop:
+            with contextlib.suppress(Exception):
+                future.cancel(force_stop=True)
+
+        # A normal shutdown must continue draining already submitted work.
+        if not self._stop_scheduling:
+            self._try_start_tasks()
+
         if wait:
-            # DEADLOCK FIX: Set flag to prevent _try_start_tasks from starting cancelled tasks
-            # Only set this when cancel_futures=True, otherwise pending tasks should be allowed to start
-            if cancel_futures:
-                self._waiting_for_shutdown = True
+            self._waiting_for_shutdown = True
             try:
-                start_time = time.time()
-                max_wait_time = 60.0  # 增加到 60 秒以支持长时间运行的任务
+                while True:
+                    with self._pool_lock:
+                        if not self._active_futures and not self._pending_tasks:
+                            break
 
-                # 轮询等待所有任务完成
-                # 注意：不能只等待 active_copy，因为 pending_tasks 会被动态启动
-                while (time.time() - start_time) < max_wait_time:
-                    # 获取当前所有活跃和待处理的任务（动态检查）
-                    with self._counter_lock:
-                        current_active = list(self._active_futures)
-                        current_pending = list(self._pending_tasks)
-
-                    # 如果没有未完成的任务，退出
-                    # HANG FIX: Check if futures are done, not just if set is empty
-                    # Cancelled futures may still be in _active_futures but are done()
-                    active_not_done = [f for f in current_active if not f.done()]
-                    if not active_not_done and not current_pending:
-                        break
-
-                    # 检查并等待活跃任务
-                    for future in current_active:
-                        try:
-                            if not future.done():
-                                future.wait(50, force_stop=False)  # 50ms 非阻塞检查
-                        except Exception:
-                            pass  # 忽略异常，继续检查其他任务
-
-                    # 处理 Qt 事件（允许新任务启动和回调执行）
                     app = QApplication.instance()
-                    if app is not None:
+                    if app is not None and threading.current_thread() == threading.main_thread():
                         app.processEvents()
-
-                    time.sleep(0.01)
-
-                # 清理引用
-                self._active_futures.clear()
-                self._pending_tasks.clear()
-
-                # 处理剩余的 Qt 事件
-                app = QApplication.instance()
-                if app is not None:
-                    app.processEvents()
-                    time.sleep(0.05)
-                    app.processEvents()
-
-                # 断开信号连接
-                for future in active_copy:
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        if hasattr(future, "_pool_connection"):
-                            future.finished_signal.disconnect(future._pool_connection)
-                            del future._pool_connection
-                        if hasattr(future, "_pool_managed"):
-                            del future._pool_managed
+                    time.sleep(0.005)
             finally:
-                # DEADLOCK FIX: Always clear the flag after wait completes
                 self._waiting_for_shutdown = False
 
-        # 检查并调用池级别完成回调
         if self._is_pool_complete():
             self._execute_done_callbacks()
 
     def add_done_callback(self, callback: Callable) -> None:
         """添加池级别完成回调，当所有任务完成时执行。
 
-        回调函数会在主线程中执行（如果存在Qt应用），在以下情况触发：
+        Qt 后端会将回调调度到主线程；标准后端直接在完成线程中执行，在以下情况触发：
         - 所有活跃任务已完成
         - 所有待处理任务已处理
 
@@ -564,13 +351,21 @@ class QThreadPoolExecutor:
             >>> # 提交任务...
             >>> # 任务完成后自动触发回调，无需调用 shutdown()
         """
-        with self._callbacks_lock:
-            self._done_callbacks.append(callback)
+        if not callable(callback):
+            raise TypeError("done_callback must be callable")
+
+        with self._pool_lock:
+            call_now = self._done_callbacks_executed
+            with self._callbacks_lock:
+                self._done_callbacks.append(callback)
+
+        if call_now:
+            self._schedule_done_callback(callback)
 
     def add_failure_callback(self, callback: Callable) -> None:
         """添加任务级别失败回调，当任何任务失败时执行。
 
-        回调函数会在主线程中执行（如果存在Qt应用），对每个失败的任务调用一次。
+        Qt 后端会将回调调度到主线程；标准后端直接在完成线程中执行，对每个失败的任务调用一次。
         可以注册多个回调。
 
         Args:
@@ -597,7 +392,7 @@ class QThreadPoolExecutor:
         with self._callbacks_lock:
             self._failure_callbacks.append((callback, param_count))
 
-    add_exception_callback = add_done_callback  # 别名
+    add_exception_callback = add_failure_callback  # 别名
 
     def _is_pool_complete(self) -> bool:
         """检查线程池是否已完成所有工作。
@@ -610,10 +405,24 @@ class QThreadPoolExecutor:
             当所有任务完成时也会触发 done callbacks。这对于 GUI 中的
             局部变量池特别有用。
         """
-        return (
-                len(self._active_futures) == 0
-                and len(self._pending_tasks) == 0
-        )
+        with self._pool_lock:
+            return not self._active_futures and not self._pending_tasks
+
+    def _schedule_done_callback(self, callback: Callable) -> None:
+        """Execute or queue a pool completion callback safely."""
+        def safe_callback():
+            try:
+                callback()
+            except Exception as e:
+                print(f"Error in pool done callback: {e}", file=sys.stderr)
+
+        if (
+                QApplication.instance() is not None
+                and threading.current_thread() == threading.main_thread()
+        ):
+            QTimer.singleShot(0, safe_callback)
+        else:
+            safe_callback()
 
     def _execute_done_callbacks(self) -> None:
         """执行所有池级别完成回调。
@@ -622,43 +431,28 @@ class QThreadPoolExecutor:
             - 只执行一次，通过 _done_callbacks_executed 标志防止重复
             - 在主线程（Qt应用存在时）或当前线程执行
         """
-        # 防止重复执行
-        if self._done_callbacks_executed:
-            return
-        self._done_callbacks_executed = True
+        with self._pool_lock:
+            if self._done_callbacks_executed:
+                return
+            self._done_callbacks_executed = True
+            with self._callbacks_lock:
+                callbacks_copy = list(self._done_callbacks)
 
         app = QApplication.instance()
-
-        # 复制回调列表避免迭代时修改
-        with self._callbacks_lock:
-            callbacks_copy = list(self._done_callbacks)
+        qt_dispatch = (
+            app is not None
+            and threading.current_thread() == threading.main_thread()
+        )
 
         for callback in callbacks_copy:
-            try:
-                if app is not None:
-                    # Qt模式：在主线程事件循环中执行
-                    # CALLBACK EXCEPTION FIX: Wrap callback to catch exceptions
-                    # Callbacks executed via QTimer.singleShot() can raise exceptions during processEvents()
-                    # which would propagate to the caller (e.g., shutdown()). We must catch and log them.
-                    def safe_callback(cb=callback):
-                        try:
-                            cb()
-                        except Exception as e:
-                            print(f"Error in pool done callback: {e}", file=sys.stderr)
-
-                    QTimer.singleShot(0, safe_callback)
-                else:
-                    # 非Qt模式：直接执行
-                    callback()
-            except Exception as e:
-                print(f"Error in pool done callback: {e}", file=sys.stderr)
+            self._schedule_done_callback(callback)
 
         # GC BUG FIX: Release self-reference AFTER done callbacks execute
         # Pool no longer needs to keep itself alive once all work is complete and callbacks fired
         # This allows Python GC to collect the pool if there are no external references
         # CRITICAL: In Qt mode, callbacks are scheduled via QTimer.singleShot(0, ...)
         # We must delay the self-reference release until those callbacks actually execute
-        if app is not None:
+        if qt_dispatch:
             # Qt mode: Delay self-reference release until after callbacks execute
             # Use longer delay (100ms) to ensure all callbacks complete
             QTimer.singleShot(100, self._release_self_reference)
@@ -668,7 +462,9 @@ class QThreadPoolExecutor:
 
     def _release_self_reference(self) -> None:
         """Release pool self-reference after callbacks have executed."""
-        self._self_reference = None
+        with self._pool_lock:
+            if self._done_callbacks_executed and not self._active_futures and not self._pending_tasks:
+                self._self_reference = None
 
     def _validate_callback(self, callback: Callable, name: str) -> int:
         """验证回调函数签名并返回参数数量。
@@ -694,6 +490,17 @@ class QThreadPoolExecutor:
             # 过滤掉self参数（类方法的第一个参数）
             if params and params[0].name == "self":
                 params = params[1:]
+
+            required_keyword_only = [
+                p.name
+                for p in params
+                if p.kind == p.KEYWORD_ONLY and p.default is p.empty
+            ]
+            if required_keyword_only:
+                raise ValueError(
+                    f"{name} has required keyword-only parameters: "
+                    + ", ".join(required_keyword_only)
+                )
 
             # 计算必需参数的数量（没有默认值的参数）
             required_param_count = len(
@@ -739,7 +546,10 @@ class QThreadPoolExecutor:
                         callback()
                     else:
                         callback(exception)
-                elif param_count == 0:
+                elif (
+                        param_count == 0
+                        and threading.current_thread() == threading.main_thread()
+                ):
                     # CALLBACK EXCEPTION FIX: Wrap callback to catch exceptions
                     def safe_callback(cb=callback):
                         try:
@@ -748,7 +558,7 @@ class QThreadPoolExecutor:
                             print(f"Error in pool failure callback: {e}", file=sys.stderr)
 
                     QTimer.singleShot(0, safe_callback)
-                else:
+                elif threading.current_thread() == threading.main_thread():
                     # CALLBACK EXCEPTION FIX: Wrap callback to catch exceptions
                     # 使用lambda捕获exception，避免闭包问题
                     def safe_callback_with_exc(e=exception, cb=callback):
@@ -758,6 +568,14 @@ class QThreadPoolExecutor:
                             print(f"Error in pool failure callback: {err}", file=sys.stderr)
 
                     QTimer.singleShot(0, safe_callback_with_exc)
+                else:
+                    # A pool task may use the standard backend even when a Qt
+                    # application exists (for example, start() from a worker
+                    # thread). There is no event loop to receive a timer there.
+                    if param_count == 0:
+                        callback()
+                    else:
+                        callback(exception)
             except Exception as e:
                 print(f"Error in pool failure callback: {e}", file=sys.stderr)
 
@@ -769,7 +587,7 @@ class QThreadPoolExecutor:
 
         Args:
             fs: QThreadWithReturn 对象的可迭代集合。
-            timeout_ms: 等待的最大毫秒数。<=0 表示无超时。
+            timeout_ms: 等待的最大毫秒数。`<0` 表示无超时，`0` 表示立即检查。
 
         Yields:
             QThreadWithReturn: 按完成顺序返回的 Future 对象。
@@ -790,24 +608,52 @@ class QThreadPoolExecutor:
 
         # 转换为整数毫秒
         futures = set(fs)
-        done = set()
-        start_time = time.monotonic() if timeout_ms > 0 else 0
-        while futures:
-            for fut in list(futures):
-                if fut.done():
-                    futures.remove(fut)
-                    done.add(fut)
-                    yield fut
-            if not futures:
-                break
-            if timeout_ms > 0:
-                elapsed = time.monotonic() - start_time
-                if elapsed > timeout_ms / 1000.0:  # 转换毫秒为秒
-                    raise TimeoutError()
-            # CRITICAL FIX: Must process Qt events to allow futures to complete
-            # Previously just slept, preventing signal/callback execution
+        if not futures:
+            return
 
-            app = QApplication.instance()
-            if app is not None:
-                app.processEvents()  # Process events to allow futures to complete
-            time.sleep(0.001)  # 1ms minimum delay to avoid CPU spinning
+        completed: queue.Queue[QThreadWithReturn] = queue.Queue()
+        observers = {}
+        for future in futures:
+            observer = lambda fut=future: completed.put(fut)
+            observers[future] = observer
+            future._add_internal_done_callback(observer)
+
+        pending = set(futures)
+        deadline = (
+            time.monotonic() + timeout_ms / 1000.0
+            if timeout_ms >= 0
+            else None
+        )
+        app = QApplication.instance()
+        try:
+            while pending:
+                if deadline is None:
+                    wait_seconds = 0.01 if (
+                        app is not None
+                        and threading.current_thread() == threading.main_thread()
+                    ) else None
+                else:
+                    wait_seconds = max(0.0, deadline - time.monotonic())
+                    if (
+                            app is not None
+                            and threading.current_thread() == threading.main_thread()
+                    ):
+                        wait_seconds = min(wait_seconds, 0.01)
+
+                try:
+                    future = completed.get(timeout=wait_seconds)
+                except queue.Empty:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError()
+                    if app is not None and threading.current_thread() == threading.main_thread():
+                        app.processEvents()
+                    continue
+
+                if future in pending:
+                    pending.remove(future)
+                    yield future
+                if app is not None and threading.current_thread() == threading.main_thread():
+                    app.processEvents()
+        finally:
+            for future, observer in observers.items():
+                future._remove_internal_done_callback(observer)
