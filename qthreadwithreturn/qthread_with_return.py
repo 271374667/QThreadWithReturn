@@ -132,6 +132,7 @@ class QThreadWithReturn(QObject):
         self._failure_callbacks: list = []  # [(callback, param_count), ...]
         self._done_callbacks_dispatched: bool = False
         self._failure_callbacks_dispatched: bool = False
+        self._terminal_dispatched: bool = False
 
         # 状态管理
         self._result: Any = None
@@ -310,8 +311,7 @@ class QThreadWithReturn(QObject):
         if not self._started:
             self._started = True
             self._store_stopped_state()
-            self._notify_completion()
-            self._clear_callbacks()
+            self._dispatch_terminal()
             return True
 
         # A running Python callable cannot be stopped safely. Record a request,
@@ -888,22 +888,8 @@ class QThreadWithReturn(QObject):
     def _on_finished_impl(self, result: Any) -> None:
         """Internal implementation of _on_finished"""
         self._store_result_state(result)
-
-        with contextlib.suppress(Exception):
-            self.result_ready_signal.emit(result)
-
         self._cleanup_timeout_timer()
-
-        # Snapshot and mark the callback batch under one lock. A callback added
-        # after this point is dispatched exactly once by add_done_callback().
-        with self._callbacks_lock:
-            callbacks_copy = list(self._done_callbacks)
-            self._done_callbacks.clear()
-            self._done_callbacks_dispatched = True
-        for callback, callback_params in callbacks_copy:
-            self._schedule_done_callback(callback, result, callback_params)
-
-        self._notify_completion()
+        self._dispatch_terminal()
 
         # STACK OVERFLOW FIX: REMOVED app.processEvents() call
         # Explicit processEvents() causes cascading recursion across multiple instances:
@@ -982,17 +968,8 @@ class QThreadWithReturn(QObject):
     def _on_error_impl(self, exception: BaseException) -> None:
         """Internal implementation of _on_error"""
         self._store_exception_state(exception)
-
         self._cleanup_timeout_timer()
-
-        with self._callbacks_lock:
-            callbacks_copy = list(self._failure_callbacks)
-            self._failure_callbacks.clear()
-            self._failure_callbacks_dispatched = True
-        for callback, callback_params in callbacks_copy:
-            self._schedule_failure_callback(callback, exception, callback_params)
-
-        self._notify_completion()
+        self._dispatch_terminal()
 
         # STACK OVERFLOW FIX: REMOVED app.processEvents() call
         # Same reasoning as in _on_finished_impl: explicit processEvents() creates
@@ -1053,27 +1030,71 @@ class QThreadWithReturn(QObject):
         except Exception as e:
             print(f"Error in failure callback: {e}", file=sys.stderr)
 
-    def _on_stopped(self) -> None:
-        """Publish a cooperative or forced stop after the callable has exited."""
-        if self._completion_notified:
-            return
-        self._store_stopped_state(force_stopped=self._is_force_stopped)
-        self._cleanup_timeout_timer()
+    def _claim_terminal_dispatch(self):
+        """Atomically claim the single terminal callback/signal dispatch."""
+        self._mutex.lock()
+        try:
+            if not self._is_finished:
+                return None
+            if self._exception is not None:
+                outcome = "error"
+                value = self._exception
+            elif self._is_cancelled or self._is_force_stopped:
+                outcome = "cancelled"
+                value = None
+            else:
+                outcome = "success"
+                value = self._result
+        finally:
+            self._mutex.unlock()
 
-        # A timeout is a failure, while an explicit cancellation intentionally
-        # does not invoke success/failure callbacks.
         with self._callbacks_lock:
-            callbacks_copy = list(self._failure_callbacks)
-            self._failure_callbacks.clear()
-            self._failure_callbacks_dispatched = True
+            if self._terminal_dispatched:
+                return None
+            self._terminal_dispatched = True
             self._done_callbacks_dispatched = True
-        if self._exception is not None:
-            for callback, callback_params in callbacks_copy:
-                self._schedule_failure_callback(
-                    callback, self._exception, callback_params
-                )
+            self._failure_callbacks_dispatched = True
+            if outcome == "success":
+                callbacks = list(self._done_callbacks)
+                self._done_callbacks.clear()
+                self._failure_callbacks.clear()
+            elif outcome == "error":
+                callbacks = list(self._failure_callbacks)
+                self._failure_callbacks.clear()
+                self._done_callbacks.clear()
+            else:
+                callbacks = []
+                self._done_callbacks.clear()
+                self._failure_callbacks.clear()
+
+        return outcome, value, callbacks
+
+    def _dispatch_terminal(self) -> bool:
+        """Publish the actual terminal state exactly once."""
+        claimed = self._claim_terminal_dispatch()
+        if claimed is None:
+            return False
+
+        outcome, value, callbacks = claimed
+        if outcome == "success":
+            with contextlib.suppress(Exception):
+                self.result_ready_signal.emit(value)
+            for callback, callback_params in callbacks:
+                self._schedule_done_callback(callback, value, callback_params)
+        elif outcome == "error":
+            for callback, callback_params in callbacks:
+                self._schedule_failure_callback(callback, value, callback_params)
 
         self._notify_completion()
+        return True
+
+    def _on_stopped(self) -> None:
+        """Publish a cooperative or forced stop after the callable has exited."""
+        self._store_stopped_state(force_stopped=self._is_force_stopped)
+        self._cleanup_timeout_timer()
+        # A timeout is stored as an exception and dispatched as a failure;
+        # an explicit cancellation intentionally invokes no user callbacks.
+        self._dispatch_terminal()
 
     def _on_thread_finished(self) -> None:
         """处理线程真正完成的信号 - SECURITY HARDENED"""

@@ -5,6 +5,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+from PySide6.QtCore import Qt
 
 from qthreadwithreturn import QThreadPoolExecutor, QThreadWithReturn
 
@@ -40,3 +41,74 @@ def test_standard_timeout_waits_for_callable_before_terminal():
         assert future.done() is True
         assert future.running() is False
         assert future.wait(1000) is True
+
+
+def test_terminal_dispatch_is_idempotent():
+    done = []
+    failures = []
+    completions = []
+    ready = []
+    done_event = threading.Event()
+
+    def on_done(result):
+        done.append(result)
+        done_event.set()
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: 7)
+        future.result_ready_signal.connect(
+            lambda result: ready.append(result), Qt.DirectConnection
+        )
+        future.add_done_callback(on_done)
+        future.add_failure_callback(lambda exc: failures.append(exc))
+        future._add_internal_done_callback(lambda: completions.append(1))
+        future.start()
+
+        assert done_event.wait(1)
+        assert future.result(1000) == 7
+        assert done == [7]
+        assert ready == [7]
+        assert completions == [1]
+
+        future._on_error(RuntimeError("late error"))
+        future._on_stopped()
+        future._on_finished(99)
+        time.sleep(0.05)
+
+        assert future.result(0) == 7
+        assert done == [7]
+        assert failures == []
+        assert ready == [7]
+        assert completions == [1]
+
+
+def test_timeout_terminal_not_overwritten_by_late_result():
+    done = []
+    failures = []
+    ready = []
+    failed_event = threading.Event()
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: "ignored")
+        future._started = True
+        future.result_ready_signal.connect(
+            lambda result: ready.append(result), Qt.DirectConnection
+        )
+        future.add_done_callback(lambda result: done.append(result))
+        future.add_failure_callback(
+            lambda exc: (failures.append(exc), failed_event.set())
+        )
+
+        future._store_exception_state(TimeoutError("timed out"))
+        future._on_stopped()
+        assert failed_event.wait(1)
+        assert len(failures) == 1
+        assert isinstance(failures[0], TimeoutError)
+
+        future._on_finished("late result")
+        time.sleep(0.02)
+
+        assert done == []
+        assert ready == []
+        with pytest.raises(TimeoutError):
+            future.result(0)
