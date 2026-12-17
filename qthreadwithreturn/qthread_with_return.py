@@ -424,11 +424,12 @@ class QThreadWithReturn(QObject):
 
         return self.cancelled()
 
-    def start(self, timeout_ms: int = -1) -> None:
+    def start(self, timeout_ms: float = -1) -> None:
         """启动线程执行任务。
 
         Args:
-            timeout_ms: 超时时间（毫秒）。`<0` 表示无超时，`0` 表示立即检查。
+            timeout_ms: 超时时间（毫秒）。`<0` 表示无超时，`0` 表示以最小
+                定时器延迟（约 1ms）立即触发超时检查。
 
         Raises:
             RuntimeError: 如果线程已在运行。
@@ -528,8 +529,8 @@ class QThreadWithReturn(QObject):
                     self._timeout_timer = QTimer()
                     self._timeout_timer.timeout.connect(self._on_timeout)
                     self._timeout_timer.setSingleShot(True)
-                    # 对于0超时，使用最小的正数值（1ms）
-                    actual_timeout = max(1, timeout_ms)
+                    # 对于0超时，使用最小的正整数值（1ms）
+                    actual_timeout = max(1, int(math.ceil(timeout_ms)))
                     self._timeout_timer.start(actual_timeout)
 
                 # 启动线程
@@ -548,7 +549,7 @@ class QThreadWithReturn(QObject):
                 if timeout_ms >= 0:
                     self._python_timeout_timer = threading.Timer(
                         max(0.001, timeout_ms / 1000.0), self._on_timeout
-                    )
+                    )  # noqa: E501
                     self._python_timeout_timer.daemon = True
                     self._python_timeout_timer.start()
 
@@ -578,7 +579,7 @@ class QThreadWithReturn(QObject):
             self._on_error_impl(exception)
         self._perform_delayed_cleanup()
 
-    def result(self, timeout_ms: int = -1) -> Any:
+    def result(self, timeout_ms: float = -1) -> Any:
         """获取任务执行结果。
 
         阻塞直到任务完成，并返回结果。如果在主线程调用，
@@ -605,10 +606,7 @@ class QThreadWithReturn(QObject):
             ... except Exception as e:
             ...     print(f"Task failed: {e}")
         """
-        # 验证 timeout_ms 参数类型
         timeout_ms = _validate_timeout_ms(timeout_ms)
-
-        # 转换为整数毫秒
 
         # STRESS TEST FIX: Fast path for already-completed futures
         # Improves concurrent result() access by avoiding polling
@@ -630,40 +628,42 @@ class QThreadWithReturn(QObject):
             return self._result
 
         app = QApplication.instance()
-        start_time = time.monotonic()
-
-        # 如果没有Qt应用，使用事件等待机制
-        if app is None:
+        on_main_thread = threading.current_thread() == threading.main_thread()
+        if app is None or not on_main_thread:
+            # No Qt event loop needs pumping: wait directly on the completion
+            # event instead of polling with sleeps.
             wait_timeout = None if timeout_ms < 0 else timeout_ms / 1000.0
-            if wait_timeout is not None and not self._ensure_completion_event().wait(wait_timeout):
+            if not self._ensure_completion_event().wait(wait_timeout):
                 raise TimeoutError()
         else:
             if timeout_ms == 0 and not self._is_finished:
                 raise TimeoutError()
-            # STRESS TEST FIX: Hybrid approach for high concurrency
-            # Check completion event first (faster), then poll with events
-            while not self._is_finished and not self._ensure_completion_event().wait(0.001):
+            start_time = time.monotonic()
+            deadline = (
+                None if timeout_ms < 0 else start_time + timeout_ms / 1000.0
+            )
+            while not self._is_finished:
                 if self._is_cancelled or self._is_force_stopped:
                     raise CancelledError()
 
-                # Process events for main thread
-                if threading.current_thread() == threading.main_thread():
-                    app.processEvents()
-
-                # STRESS TEST FIX: Increased sleep times to reduce CPU load under concurrency
-                # Higher minimums prevent busy-waiting when many threads call result()
-                elapsed_ms = (time.monotonic() - start_time) * 1000  # 转换为毫秒
+                elapsed_ms = (time.monotonic() - start_time) * 1000.0
                 if elapsed_ms < 500:
-                    time.sleep(0.005)  # 5ms (was 1ms) - less aggressive under load
+                    wait_seconds = 0.005
                 elif elapsed_ms < 2000:
-                    time.sleep(0.020)  # 20ms (was 10ms)
+                    wait_seconds = 0.020
                 else:
-                    time.sleep(0.050)  # 50ms (unchanged)
+                    wait_seconds = 0.050
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    wait_seconds = min(wait_seconds, remaining)
 
-                if timeout_ms >= 0 and elapsed_ms >= timeout_ms:
-                    raise TimeoutError()
+                if self._ensure_completion_event().wait(wait_seconds):
+                    break
+                app.processEvents()
 
-        if app is not None and threading.current_thread() == threading.main_thread():
+        if app is not None and on_main_thread:
             self._cleanup_timeout_timer()
             # Deliver any queued completion notification before returning so
             # callbacks are scheduled while a live reference to this future
@@ -679,7 +679,7 @@ class QThreadWithReturn(QObject):
 
         return self._result
 
-    def exception(self, timeout_ms: int = -1) -> Optional[BaseException]:
+    def exception(self, timeout_ms: float = -1) -> Optional[BaseException]:
         """获取任务执行时抛出的异常。
 
         Args:
@@ -756,7 +756,7 @@ class QThreadWithReturn(QObject):
             and self._terminal_exception_on_stop is None
         )
 
-    def wait(self, timeout_ms: int = -1, force_stop: bool = False) -> bool:
+    def wait(self, timeout_ms: float = -1, force_stop: bool = False) -> bool:
         """等待任务完成。
 
         Args:
