@@ -195,6 +195,10 @@ class QThreadWithReturn(QObject):
         self._cancel_requested: bool = False
         self._terminal_exception_on_stop: Optional[BaseException] = None
         self._completion_notified: bool = False
+        # Pool-managed execution: a persistent pool worker runs the callable
+        # instead of this future creating its own QThread/threading.Thread.
+        self._pool_execution: bool = False
+        self._pool_running: bool = False
 
         # 超时管理
         self._timeout_timer: Optional[QTimer] = None
@@ -375,6 +379,16 @@ class QThreadWithReturn(QObject):
             self._store_stopped_state()
             self._dispatch_terminal()
             return True
+
+        # Pool-managed futures execute on persistent worker threads. A graceful
+        # cancel is published after the callable returns; force_stop publishes
+        # the cancellation immediately and lets the worker discard the result
+        # (the shared worker thread is never terminated).
+        if self._pool_execution:
+            if force_stop and not self._is_finished:
+                self._store_stopped_state(force_stopped=True)
+                self._dispatch_terminal()
+            return self.cancelled()
 
         # A running Python callable cannot be stopped safely. Record a request,
         # keep the task non-terminal, and only publish cancellation after the
@@ -564,6 +578,55 @@ class QThreadWithReturn(QObject):
             self._fail_start(exc)
             raise
 
+    def _configure_for_pool_execution(self, use_qt_mode: bool) -> None:
+        """Configure this future to be executed by a pool worker thread."""
+        self._pool_execution = True
+        self._use_qt_mode = use_qt_mode
+        if use_qt_mode:
+            _ensure_main_dispatcher()
+
+    def _claim_for_pool_execution(self) -> bool:
+        """Atomically reserve an unstarted pool future for one worker."""
+        with self._cancel_lock:
+            if self._started or self._is_finished or self._cancel_requested:
+                return False
+            self._started = True
+            self._pool_running = True
+            return True
+
+    def _execute_pool_task(self) -> None:
+        """Run the callable on the pool worker that claimed this future."""
+        if self._is_finished:
+            return
+        if self._cancel_requested:
+            self._on_stopped()
+            return
+        try:
+            result = self._func(*self._args, **self._kwargs)
+        except BaseException as exc:
+            if self._is_finished or self._cancel_requested:
+                self._on_stopped()
+            else:
+                self._on_error(exc)
+        else:
+            if self._is_finished or self._cancel_requested:
+                self._on_stopped()
+            else:
+                self._on_finished(result)
+
+    def _publish_pool_initializer_error(self, exception: BaseException) -> None:
+        """Publish a worker initializer failure on this future."""
+        if self._is_finished:
+            return
+        self._on_error(exception)
+
+    def _finish_pool_execution(self) -> None:
+        """Finalize worker-owned future state after its callable returns."""
+        self._pool_running = False
+        self._thread_really_finished = True
+        with contextlib.suppress(BaseException):
+            self._perform_delayed_cleanup()
+
     def _fail_start(self, exception: BaseException) -> None:
         """Publish an infrastructure failure from ``start()`` exactly once."""
         thread = self._thread
@@ -725,6 +788,8 @@ class QThreadWithReturn(QObject):
         """
         if self._is_finished or self._thread_really_finished or self._is_force_stopped:
             return False
+        if self._pool_execution:
+            return self._pool_running
         if self._use_qt_mode:
             thread = self._thread
             if thread is None:
@@ -795,7 +860,34 @@ class QThreadWithReturn(QObject):
         if self._is_cancelled or self._is_force_stopped:
             return True
 
-        if not self._use_qt_mode:
+        if self._pool_execution:
+            if timeout_ms == 0:
+                result = self._is_finished
+            else:
+                app = QApplication.instance()
+                on_main = (
+                    app is not None
+                    and threading.current_thread() == threading.main_thread()
+                )
+                deadline = (
+                    None if timeout_ms < 0
+                    else time.monotonic() + timeout_ms / 1000.0
+                )
+                event = self._ensure_completion_event()
+                while not self._is_finished:
+                    if deadline is None:
+                        slice_seconds = 0.005
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        slice_seconds = min(0.005, remaining)
+                    if event.wait(slice_seconds):
+                        break
+                    if on_main:
+                        app.processEvents()
+                result = self._is_finished or self._thread_really_finished
+        elif not self._use_qt_mode:
             python_thread = self._python_thread
             if python_thread is None:
                 return self._is_finished

@@ -10,10 +10,15 @@ from collections import deque
 from concurrent.futures import CancelledError, TimeoutError
 from typing import Callable, Optional, Iterable, Iterator, Set, Tuple
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QThread, QTimer
 from PySide6.QtWidgets import QApplication
 
-from qthreadwithreturn.qthread_with_return import QThreadWithReturn, _validate_timeout_ms
+from qthreadwithreturn.qthread_with_return import (
+    QThreadWithReturn,
+    _dispatch_to_main_thread,
+    _ensure_main_dispatcher,
+    _validate_timeout_ms,
+)
 
 
 class QThreadPoolExecutor:
@@ -112,8 +117,11 @@ class QThreadPoolExecutor:
         self._counter_lock = self._pool_lock
         self._active_futures: Set[QThreadWithReturn] = set()
         self._pending_tasks = deque()
+        self._ready_tasks = deque()
         self._running_workers: int = 0
         self._thread_counter = 0
+        self._worker_threads: list[threading.Thread] = []
+        self._worker_counter = 0
         self._waiting_for_shutdown = False  # Track if shutdown(wait=True) is in progress
         self._stop_scheduling = False
 
@@ -183,25 +191,128 @@ class QThreadPoolExecutor:
                         "for queued work to start"
                     )
             self._thread_counter += 1
-            thread_name = None
-            if self._thread_name_prefix:
-                thread_name = (
-                    f"{self._thread_name_prefix}-Worker-{self._thread_counter}"
-                )
-            future = QThreadWithReturn(
-                fn,
-                *args,
-                initializer=self._initializer,
-                initargs=self._initargs,
-                thread_name=thread_name,
-                **kwargs,
+            use_qt_mode = (
+                QApplication.instance() is not None
+                and threading.current_thread() == threading.main_thread()
             )
+            future = QThreadWithReturn(fn, *args, **kwargs)
+            future._configure_for_pool_execution(use_qt_mode)
+            if use_qt_mode:
+                _ensure_main_dispatcher()
             if self._done_callbacks_executed:
                 # A new submission starts a new work batch.
                 self._done_callbacks_executed = False
             self._pending_tasks.append(future)
+            self._spawn_worker_locked()
             self._try_start_tasks()
             return future
+
+    def _spawn_worker_locked(self) -> None:
+        """Create one persistent worker thread until max_workers is reached."""
+        if len(self._worker_threads) >= self._max_workers:
+            return
+        self._worker_counter += 1
+        worker_id = self._worker_counter
+        if self._thread_name_prefix:
+            thread_name = f"{self._thread_name_prefix}-Worker-{worker_id}"
+        else:
+            thread_name = f"QThreadPoolExecutor-Worker-{worker_id}"
+        worker = threading.Thread(
+            target=self._worker_loop,
+            args=(worker_id, thread_name),
+            name=thread_name,
+            daemon=True,
+        )
+        self._worker_threads.append(worker)
+        worker.start()
+
+    def _worker_loop(self, worker_id: int, thread_name: str) -> None:
+        """Persistent worker loop: runs initializer once, then reuses thread."""
+        if QApplication.instance() is not None:
+            with contextlib.suppress(Exception):
+                QThread.currentThread().setObjectName(thread_name)
+
+        initializer_error: Optional[BaseException] = None
+        if self._initializer is not None:
+            try:
+                self._initializer(*self._initargs)
+            except BaseException as exc:
+                initializer_error = exc
+
+        while True:
+            future: Optional[QThreadWithReturn] = None
+            with self._pool_condition:
+                while True:
+                    if self._stop_scheduling:
+                        return
+                    if self._ready_tasks:
+                        future = self._ready_tasks.popleft()
+                        break
+                    if self._shutdown:
+                        return
+                    self._pool_condition.wait()
+
+            try:
+                if initializer_error is not None:
+                    future._publish_pool_initializer_error(initializer_error)
+                else:
+                    future._execute_pool_task()
+            except BaseException as exc:
+                if not future._is_finished:
+                    with contextlib.suppress(BaseException):
+                        future._on_error(exc)
+            finally:
+                with contextlib.suppress(BaseException):
+                    future._finish_pool_execution()
+
+    def _claim_future_locked(self, future: QThreadWithReturn) -> bool:
+        """Claim a pending future for scheduling and register accounting."""
+        if not future._claim_for_pool_execution():
+            return False
+        self._running_workers += 1
+        self._active_futures.add(future)
+        connection = self._make_pool_connection(future)
+        future._pool_connection = connection
+        future._pool_managed = True
+        future._add_internal_done_callback(connection)
+        self._ready_tasks.append(future)
+        return True
+
+    def _make_pool_connection(self, future: QThreadWithReturn):
+        strong_self = self
+
+        def safe_on_finished():
+            with strong_self._pool_lock:
+                if future not in strong_self._active_futures:
+                    return
+                strong_self._active_futures.remove(future)
+                strong_self._running_workers -= 1
+                strong_self._pool_condition.notify_all()
+
+            failure_exception = None
+            try:
+                failure_exception = future.exception()
+            except CancelledError:
+                pass
+            except BaseException:
+                # The future already owns the exception; failure callback
+                # dispatch must never break pool accounting.
+                pass
+
+            future._remove_internal_done_callback(safe_on_finished)
+            with contextlib.suppress(AttributeError):
+                del future._pool_connection
+            with contextlib.suppress(AttributeError):
+                del future._pool_managed
+
+            # Release the slot before invoking user failure callbacks.
+            strong_self._try_start_tasks()
+            if failure_exception is not None:
+                strong_self._call_failure_callbacks(failure_exception)
+            if strong_self._is_pool_complete():
+                strong_self._execute_done_callbacks()
+
+        return safe_on_finished
 
     def _try_start_tasks(self):
         with self._pool_lock:
@@ -210,64 +321,11 @@ class QThreadPoolExecutor:
                 return
             if not self._self_reference and (self._active_futures or self._pending_tasks):
                 self._self_reference = self
-
             while self._pending_tasks and self._running_workers < self._max_workers:
                 future = self._pending_tasks.popleft()
                 if future.done():
                     continue
-
-                self._running_workers += 1
-                self._active_futures.add(future)
-                strong_self = self
-
-                def make_safe_on_finished(fut):
-                    def safe_on_finished():
-                        with strong_self._pool_lock:
-                            if fut not in strong_self._active_futures:
-                                return
-                            strong_self._active_futures.remove(fut)
-                            strong_self._running_workers -= 1
-                            strong_self._pool_condition.notify_all()
-
-                        failure_exception = None
-                        try:
-                            failure_exception = fut.exception()
-                        except CancelledError:
-                            pass
-                        except BaseException:
-                            # The future already owns the exception; failure
-                            # callback dispatch must never break pool accounting.
-                            pass
-
-                        fut._remove_internal_done_callback(safe_on_finished)
-                        with contextlib.suppress(AttributeError):
-                            del fut._pool_connection
-                        with contextlib.suppress(AttributeError):
-                            del fut._pool_managed
-
-                        # Release the slot and schedule queued work before
-                        # invoking user failure callbacks.
-                        strong_self._try_start_tasks()
-                        if failure_exception is not None:
-                            strong_self._call_failure_callbacks(failure_exception)
-                        if strong_self._is_pool_complete():
-                            strong_self._execute_done_callbacks()
-
-                    return safe_on_finished
-
-                connection = make_safe_on_finished(future)
-                future._pool_connection = connection
-                future._pool_managed = True
-                future._add_internal_done_callback(connection)
-
-                try:
-                    future.start()
-                except BaseException as exc:
-                    # Publish a terminal failure. The internal callback performs
-                    # the same accounting as every other completion path.
-                    future._store_exception_state(exc)
-                    future._notify_completion()
-                    break
+                self._claim_future_locked(future)
             self._pool_condition.notify_all()
 
     def shutdown(
@@ -357,6 +415,16 @@ class QThreadPoolExecutor:
                         )
                     if on_qt_main:
                         app.processEvents()
+                # Reap idle workers with a bounded wait so normal shutdowns
+                # release threads promptly without blocking on detached tasks.
+                join_deadline = time.monotonic() + 0.2
+                for worker in list(self._worker_threads):
+                    if worker is threading.current_thread():
+                        continue
+                    remaining = join_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    worker.join(timeout=remaining)
             finally:
                 self._waiting_for_shutdown = False
 
@@ -454,13 +522,10 @@ class QThreadPoolExecutor:
             except BaseException as e:
                 print(f"Error in pool done callback: {e}", file=sys.stderr)
 
-        if (
-                QApplication.instance() is not None
-                and threading.current_thread() == threading.main_thread()
-        ):
-            QTimer.singleShot(0, safe_callback)
-        else:
-            safe_callback()
+        if QApplication.instance() is not None:
+            if _dispatch_to_main_thread(safe_callback):
+                return
+        safe_callback()
 
     def _execute_done_callbacks(self) -> None:
         """执行所有池级别完成回调。
@@ -479,10 +544,7 @@ class QThreadPoolExecutor:
                 callbacks_copy = list(self._done_callbacks)
 
         app = QApplication.instance()
-        qt_dispatch = (
-            app is not None
-            and threading.current_thread() == threading.main_thread()
-        )
+        qt_dispatch = app is not None
 
         for callback in callbacks_copy:
             self._schedule_done_callback(callback)
@@ -490,10 +552,12 @@ class QThreadPoolExecutor:
         # GC BUG FIX: Release self-reference AFTER done callbacks execute
         # Pool no longer needs to keep itself alive once all work is complete and callbacks fired
         # This allows Python GC to collect the pool if there are no external references
-        # CRITICAL: In Qt mode, callbacks are scheduled via QTimer.singleShot(0, ...)
-        # Queue the release timer after them instead of using an arbitrary delay.
         if qt_dispatch:
-            QTimer.singleShot(0, self._release_self_reference)
+            def release_later():
+                QTimer.singleShot(0, self._release_self_reference)
+
+            if not _dispatch_to_main_thread(release_later):
+                self._release_self_reference()
         else:
             # Non-Qt mode: Callbacks already executed, release immediately
             self._self_reference = None
@@ -584,10 +648,7 @@ class QThreadPoolExecutor:
                         callback()
                     else:
                         callback(exception)
-                elif (
-                        param_count == 0
-                        and threading.current_thread() == threading.main_thread()
-                ):
+                elif param_count == 0:
                     # CALLBACK EXCEPTION FIX: Wrap callback to catch exceptions
                     def safe_callback(cb=callback):
                         try:
@@ -595,8 +656,9 @@ class QThreadPoolExecutor:
                         except BaseException as e:
                             print(f"Error in pool failure callback: {e}", file=sys.stderr)
 
-                    QTimer.singleShot(0, safe_callback)
-                elif threading.current_thread() == threading.main_thread():
+                    if not _dispatch_to_main_thread(safe_callback):
+                        safe_callback()
+                else:
                     # CALLBACK EXCEPTION FIX: Wrap callback to catch exceptions
                     # 使用lambda捕获exception，避免闭包问题
                     def safe_callback_with_exc(e=exception, cb=callback):
@@ -605,15 +667,8 @@ class QThreadPoolExecutor:
                         except BaseException as err:
                             print(f"Error in pool failure callback: {err}", file=sys.stderr)
 
-                    QTimer.singleShot(0, safe_callback_with_exc)
-                else:
-                    # A pool task may use the standard backend even when a Qt
-                    # application exists (for example, start() from a worker
-                    # thread). There is no event loop to receive a timer there.
-                    if param_count == 0:
-                        callback()
-                    else:
-                        callback(exception)
+                    if not _dispatch_to_main_thread(safe_callback_with_exc):
+                        safe_callback_with_exc()
             except BaseException as e:
                 print(f"Error in pool failure callback: {e}", file=sys.stderr)
 

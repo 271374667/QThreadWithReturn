@@ -307,6 +307,35 @@ def test_late_done_callback_from_background_runs_on_main_thread(qapp_session):
     assert called == [("ok", main_ident)]
 
 
+def test_pool_reuses_worker_threads():
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=2)
+        futures = [pool.submit(threading.get_ident) for _ in range(12)]
+        results = [future.result(2000) for future in futures]
+        pool.shutdown(wait=True)
+
+    assert len(results) == 12
+    assert 1 <= len(set(results)) <= 2
+
+
+def test_pool_initializer_runs_once_per_worker():
+    calls = []
+    lock = threading.Lock()
+
+    def initializer():
+        with lock:
+            calls.append(threading.get_ident())
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=2, initializer=initializer)
+        futures = [pool.submit(lambda: 1) for _ in range(10)]
+        assert [future.result(2000) for future in futures] == [1] * 10
+        pool.shutdown(wait=True)
+
+    assert len(calls) == 2
+    assert len(set(calls)) == 2
+
+
 def test_pool_zero_pending_limit_allows_immediate_execution():
     release = threading.Event()
     started = threading.Event()
@@ -383,7 +412,7 @@ def test_pool_failure_callback_does_not_block_next_task():
         order.append(("failure_callback", type(exc).__name__, result))
 
     with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
-        pool = QThreadPoolExecutor(max_workers=1)
+        pool = QThreadPoolExecutor(max_workers=2)
         first = pool.submit(failing_task)
         pool.add_failure_callback(failure_callback)
         holder["future"] = pool.submit(pending_task)
