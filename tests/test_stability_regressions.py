@@ -5,7 +5,7 @@ import time
 from unittest.mock import patch
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 
 from qthreadwithreturn import QThreadPoolExecutor, QThreadWithReturn
 
@@ -122,6 +122,29 @@ def test_done_callback_can_shutdown_pool_without_deadlock():
 
         assert done_event.wait(2)
         assert future.result(0) == 1
+
+
+def test_qt_thread_wait_with_events_pumps_event_loop(qapp_session):
+    release = threading.Event()
+    started = threading.Event()
+
+    def task():
+        started.set()
+        release.wait(2)
+
+    future = QThreadWithReturn(task)
+    future.start()
+    assert started.wait(1)
+
+    processed = []
+    QTimer.singleShot(10, lambda: processed.append(True))
+    try:
+        stopped = future._wait_qt_thread_with_events(future._thread, 40)
+        assert stopped is False
+        assert processed
+    finally:
+        release.set()
+        future.wait(1000)
 
 
 def test_cancelled_false_when_cancel_requested_after_success():

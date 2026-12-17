@@ -325,7 +325,7 @@ class QThreadWithReturn(QObject):
         if self._use_qt_mode and thread is not None and thread.isRunning():
             thread.requestInterruption()
             if force_stop:
-                if thread.wait(100):
+                if self._wait_qt_thread_with_events(thread, 100):
                     self._store_stopped_state(force_stopped=False)
                     self._dispatch_terminal()
                     self._thread_really_finished = True
@@ -333,7 +333,7 @@ class QThreadWithReturn(QObject):
 
                 with contextlib.suppress(AttributeError, RuntimeError):
                     thread.quit()
-                    if thread.wait(200):
+                    if self._wait_qt_thread_with_events(thread, 200):
                         self._store_stopped_state(force_stopped=False)
                         self._dispatch_terminal()
                         self._thread_really_finished = True
@@ -348,7 +348,7 @@ class QThreadWithReturn(QObject):
                             stacklevel=2,
                         )
                     thread.terminate()
-                    terminated = thread.wait(2000)
+                    terminated = self._wait_qt_thread_with_events(thread, 2000)
                     if not terminated:
                         print(
                             "Warning: Thread did not terminate after 2 seconds; "
@@ -1217,6 +1217,57 @@ class QThreadWithReturn(QObject):
                     self._thread.deleteLater()
             self._thread = None
 
+    def _wait_qt_thread_with_events(
+            self, thread: Optional[QThread], timeout_ms: float
+    ) -> bool:
+        """Wait for a QThread in short slices while pumping Qt events.
+
+        This keeps the GUI responsive during timeout/force-stop waits and lets
+        queued completion signals run instead of freezing the main thread.
+        """
+        if thread is None:
+            return True
+        try:
+            if not thread.isRunning():
+                return True
+        except (AttributeError, RuntimeError):
+            return True
+
+        deadline = (
+            None if timeout_ms < 0 else time.monotonic() + timeout_ms / 1000.0
+        )
+        app = QApplication.instance()
+        pump_events = (
+            app is not None
+            and threading.current_thread() == threading.main_thread()
+        )
+        while True:
+            if deadline is None:
+                slice_ms = 10
+            else:
+                remaining_ms = (deadline - time.monotonic()) * 1000.0
+                if remaining_ms <= 0:
+                    try:
+                        return not thread.isRunning()
+                    except (AttributeError, RuntimeError):
+                        return True
+                slice_ms = max(1, min(10, int(math.ceil(remaining_ms))))
+            started = time.monotonic()
+            try:
+                if thread.wait(slice_ms):
+                    return True
+            except (AttributeError, RuntimeError):
+                try:
+                    return not thread.isRunning()
+                except (AttributeError, RuntimeError):
+                    return True
+            # wait() may return immediately (for example a mocked wait); avoid
+            # busy spinning in that case.
+            if time.monotonic() - started < 0.001:
+                time.sleep(0.001)
+            if pump_events:
+                app.processEvents()
+
     def _on_timeout(self) -> None:
         """处理超时 - 触发 TimeoutError 异常"""
         # Atomically arbitrate timeout and explicit cancellation so one cannot
@@ -1233,13 +1284,15 @@ class QThreadWithReturn(QObject):
                 "Thread execution timed out"
             )
             self._cancel_requested = True
-        if self._worker:
-            self._worker._should_stop = True
+        worker = self._worker
+        if worker is not None:
+            worker._should_stop = True
 
-        if self._use_qt_mode and self._thread and self._thread.isRunning():
+        thread = self._thread
+        if self._use_qt_mode and thread is not None and thread.isRunning():
             with contextlib.suppress(Exception):
-                self._thread.requestInterruption()
-                stopped = self._thread.wait(100)
+                thread.requestInterruption()
+                stopped = self._wait_qt_thread_with_events(thread, 100)
                 if not stopped:
                     warnings.warn(
                         "QThread.terminate() is a last-resort operation and may "
@@ -1247,8 +1300,14 @@ class QThreadWithReturn(QObject):
                         RuntimeWarning,
                         stacklevel=2,
                     )
-                    self._thread.terminate()
-                    stopped = self._thread.wait(1000)
+                    thread.terminate()
+                    stopped = self._wait_qt_thread_with_events(thread, 1000)
+                    if not stopped:
+                        print(
+                            "Warning: Thread did not terminate after timeout; "
+                            "the future remains non-terminal",
+                            file=sys.stderr,
+                        )
                 if stopped:
                     self._on_stopped()
                     self._on_thread_finished()
@@ -1256,7 +1315,6 @@ class QThreadWithReturn(QObject):
             # The Qt timer can race with QThread.finished.  In that window there
             # is no running thread left to emit the stopped signal, so publish
             # the timeout directly instead of leaving the Future pending.
-            thread = self._thread
             if thread is None or self._thread_really_finished or not thread.isRunning():
                 self._on_stopped()
         # A Python thread cannot be killed safely. Its worker observes
