@@ -42,7 +42,7 @@ import warnings
 from concurrent.futures import CancelledError, TimeoutError
 from typing import Callable, Any, Optional
 
-from PySide6.QtCore import QThread, QObject, Signal, QTimer, QMutex, QWaitCondition, Qt
+from PySide6.QtCore import QThread, QObject, Signal, QTimer, QMutex, Qt
 from PySide6.QtWidgets import QApplication
 
 
@@ -231,11 +231,9 @@ class QThreadWithReturn(QObject):
         # 超时管理
         self._timeout_timer: Optional[QTimer] = None
         self._python_timeout_timer: Optional[threading.Timer] = None
-        self._timeout_ms: int = -1
 
         # 线程同步
         self._mutex: QMutex = QMutex()
-        self._wait_condition: QWaitCondition = QWaitCondition()
 
         # 备用同步机制（用于无Qt应用时）- 延迟初始化以避免PySide6导入钩子递归
         self._completion_event: Optional[threading.Event] = None
@@ -1025,7 +1023,6 @@ class QThreadWithReturn(QObject):
             self._result = result
             self._exception = None
             self._is_finished = True
-            self._wait_condition.wakeAll()
         finally:
             self._mutex.unlock()
         self._ensure_completion_event().set()
@@ -1039,7 +1036,6 @@ class QThreadWithReturn(QObject):
                 return False
             self._exception = exception
             self._is_finished = True
-            self._wait_condition.wakeAll()
         finally:
             self._mutex.unlock()
         self._ensure_completion_event().set()
@@ -1058,7 +1054,6 @@ class QThreadWithReturn(QObject):
             self._is_cancelled = True
             self._is_force_stopped = force_stopped
             self._is_finished = True
-            self._wait_condition.wakeAll()
         finally:
             self._mutex.unlock()
         self._ensure_completion_event().set()
@@ -1152,26 +1147,6 @@ class QThreadWithReturn(QObject):
         except BaseException as e:
             print(f"Error in {callback_name}: {e}", file=sys.stderr)
 
-    def _execute_done_callback(self, result: Any) -> None:
-        """在主线程中执行完成回调（兼容性方法）"""
-        try:
-            if self._done_callbacks and not self._is_cancelled and not self._is_force_stopped:
-                # Execute all callbacks in order
-                with self._callbacks_lock:
-                    callbacks_copy = list(self._done_callbacks)
-                for callback, callback_params in callbacks_copy:
-                    try:
-                        self._call_callback_with_result(
-                            callback,
-                            result,
-                            callback_params,
-                            "done_callback",
-                        )
-                    except BaseException as e:
-                        print(f"Error in done callback: {e}", file=sys.stderr)
-        except BaseException as e:
-            print(f"Error executing done callbacks: {e}", file=sys.stderr)
-
     def _on_error(self, exception: BaseException) -> None:
         """处理线程错误信号"""
         # STACK OVERFLOW FIX: Prevent recursive re-entry
@@ -1214,25 +1189,6 @@ class QThreadWithReturn(QObject):
         self._execute_failure_callback_safely(
             callback, exception, param_count
         )
-
-    def _execute_failure_callback(self, exception: BaseException) -> None:
-        """在主线程中执行失败回调"""
-        try:
-            if self._failure_callbacks and not self._is_cancelled and not self._is_force_stopped:
-                # Execute all failure callbacks in order
-                with self._callbacks_lock:
-                    callbacks_copy = list(self._failure_callbacks)
-                for callback, callback_params in callbacks_copy:
-                    try:
-                        # 对于异常回调，总是传递异常对象（如果callback需要的话）
-                        if callback_params == 0:
-                            callback()
-                        else:
-                            callback(exception)
-                    except BaseException as e:
-                        print(f"Error in failure callback: {e}", file=sys.stderr)
-        except BaseException as e:
-            print(f"Error executing failure callbacks: {e}", file=sys.stderr)
 
     def _execute_failure_callback_safely(
             self, callback: Callable, exception: BaseException, param_count: int
@@ -1564,12 +1520,6 @@ class QThreadWithReturn(QObject):
                 with contextlib.suppress(RuntimeError, AttributeError):
                     timeout_timer.deleteLater()
 
-    def _clear_callbacks(self) -> None:
-        """Fix #2: Clear callback references to break circular refs"""
-        with self._callbacks_lock:
-            self._done_callbacks.clear()
-            self._failure_callbacks.clear()
-
     def _cleanup_resources(self) -> None:
         """清理资源 - 增强版：支持 force_stop 场景的完善清理"""
         # CRITICAL SECURITY FIX: Prevent concurrent cleanup (deadlock/double-free)
@@ -1600,46 +1550,7 @@ class QThreadWithReturn(QObject):
             # 1. 清理超时定时器
             self._cleanup_timeout_timer()
 
-            # 2. 处理 mutex（带超时保护）
-            mutex_locked = False
-            try:
-                if hasattr(self, "_mutex") and self._mutex is not None:
-                    try:
-                        # Try to lock with timeout to prevent deadlock
-                        mutex_locked = self._mutex.tryLock(100)  # 100ms timeout
-
-                        if mutex_locked:
-                            if (
-                                    hasattr(self, "_wait_condition")
-                                    and self._wait_condition is not None
-                            ):
-                                self._wait_condition.wakeAll()
-                        else:
-                            # Failed to acquire mutex - log warning but continue cleanup
-                            print(
-                                "Warning: Failed to acquire mutex during cleanup (possible deadlock avoided)",
-                                file=sys.stderr,
-                            )
-                    except Exception as e:
-                        # Mutex operation failed - log but continue
-                        print(
-                            f"Warning: Mutex operation failed during cleanup: {e}",
-                            file=sys.stderr,
-                        )
-                    finally:
-                        if mutex_locked:
-                            try:
-                                self._mutex.unlock()
-                            except Exception as e:
-                                # CRITICAL: Unlock failed - this is serious
-                                print(
-                                    f"CRITICAL: Mutex unlock failed: {e} - potential deadlock",
-                                    file=sys.stderr,
-                                )
-            except Exception as e:
-                print(f"Error in mutex cleanup: {e}", file=sys.stderr)
-
-            # 3. 设置完成事件
+            # 2. 设置完成事件
             with contextlib.suppress(Exception):
                 if (
                         hasattr(self, "_completion_event")
@@ -1647,7 +1558,7 @@ class QThreadWithReturn(QObject):
                 ):
                     self._ensure_completion_event().set()
 
-            # 4. 断开 worker 信号并清理父级回调引用
+            # 3. 断开 worker 信号并清理父级回调引用
             if worker is not None:
                 if self._signals_connected:
                     with warnings.catch_warnings():
@@ -1673,7 +1584,7 @@ class QThreadWithReturn(QObject):
                     if hasattr(worker, callback_name):
                         setattr(worker, callback_name, None)
 
-            # 5. 断开 thread 信号
+            # 4. 断开 thread 信号
             if thread is not None and self._signals_connected:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
@@ -1683,7 +1594,7 @@ class QThreadWithReturn(QObject):
                             with contextlib.suppress(RuntimeError, TypeError):
                                 signal.disconnect()
 
-            # 6. 延迟清理 Qt 对象（仅 Qt 后端拥有这些对象的生命周期）
+            # 5. 延迟清理 Qt 对象（仅 Qt 后端拥有这些对象的生命周期）
             # A QApplication may exist while this Future intentionally uses the
             # standard backend (for example, start() called from a worker thread).
             # Only Qt-owned objects may be deferred with deleteLater().
@@ -1696,7 +1607,7 @@ class QThreadWithReturn(QObject):
                     with contextlib.suppress(RuntimeError, AttributeError):
                         thread.deleteLater()
 
-            # 7. 清除回调引用（只在 force_stop 时）
+            # 6. 清除回调引用（只在 force_stop 时）
             if self._is_force_stopped:
                 with self._callbacks_lock:
                     self._done_callbacks.clear()
@@ -1800,75 +1711,3 @@ class QThreadWithReturn(QObject):
             """Direct cancellation callback used by the standard backend."""
             if hasattr(self, "_parent_stopped_callback"):
                 self._parent_stopped_callback()
-
-    def _set_running_state(self) -> None:
-        """设置为运行状态（用于 QThreadPoolExecutor）"""
-        self._mutex.lock()
-        try:
-            self._is_finished = False
-            self._is_cancelled = False
-        finally:
-            self._mutex.unlock()
-
-    def _set_result(self, result: Any) -> None:
-        """直接设置结果（用于 QThreadPoolExecutor）"""
-        self._mutex.lock()
-        try:
-            if not self._is_cancelled:
-                self._result = result
-                self._is_finished = True
-                self._wait_condition.wakeAll()
-        finally:
-            self._mutex.unlock()
-
-        # 设置完成事件（备用同步机制）
-        self._ensure_completion_event().set()
-
-        # 发射完成信号
-        self.finished_signal.emit()
-
-        # 调用完成回调 - 执行所有回调
-        if self._done_callbacks and not self._is_cancelled:
-            with self._callbacks_lock:
-                callbacks_to_execute = list(self._done_callbacks)
-            for callback, callback_params in callbacks_to_execute:
-                try:
-                    self._call_callback_with_result(
-                        callback,
-                        result,
-                        callback_params,
-                        "done_callback",
-                    )
-                except Exception as e:
-                    print(f"Error in done callback: {e}", file=sys.stderr)
-
-    def _set_exception(self, exception: Exception) -> None:
-        """直接设置异常（用于 QThreadPoolExecutor）"""
-        self._mutex.lock()
-        try:
-            if not self._is_cancelled:
-                self._exception = exception
-                self._is_finished = True
-                self._wait_condition.wakeAll()
-        finally:
-            self._mutex.unlock()
-
-        # 设置完成事件（备用同步机制）
-        self._ensure_completion_event().set()
-
-        # 发射完成信号
-        self.finished_signal.emit()
-
-        # 调用失败回调 - 执行所有回调
-        if self._failure_callbacks and not self._is_cancelled:
-            with self._callbacks_lock:
-                callbacks_to_execute = list(self._failure_callbacks)
-            for callback, callback_params in callbacks_to_execute:
-                try:
-                    # 对于异常回调，总是传递异常对象（如果callback需要的话）
-                    if callback_params == 0:
-                        callback()
-                    else:
-                        callback(exception)
-                except Exception as e:
-                    print(f"Error in failure callback: {e}", file=sys.stderr)
