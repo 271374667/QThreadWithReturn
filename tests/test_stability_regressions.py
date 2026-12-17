@@ -278,6 +278,64 @@ def test_late_done_callback_from_background_runs_on_main_thread(qapp_session):
     assert called == [("ok", main_ident)]
 
 
+def test_pool_zero_pending_limit_allows_immediate_execution():
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocking_task():
+        started.set()
+        release.wait(2)
+        return "active"
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1, max_pending_tasks=0)
+        first = pool.submit(lambda: "immediate")
+        assert first.result(1000) == "immediate"
+
+        deadline = time.monotonic() + 1.0
+        while pool._active_futures and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not pool._active_futures
+
+        second = pool.submit(lambda: "second")
+        assert second.result(1000) == "second"
+        deadline = time.monotonic() + 1.0
+        while pool._active_futures and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        active = pool.submit(blocking_task)
+        assert started.wait(1)
+        with pytest.raises(RuntimeError, match="queue is full"):
+            pool.submit(lambda: "rejected")
+
+        release.set()
+        assert active.result(1000) == "active"
+        pool.shutdown(wait=True)
+
+
+def test_pool_done_callbacks_fire_once_per_batch():
+    calls = []
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1)
+        pool.add_done_callback(lambda: calls.append(len(calls) + 1))
+
+        first = pool.submit(lambda: 1)
+        assert first.result(1000) == 1
+        deadline = time.monotonic() + 1.0
+        while len(calls) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert calls == [1]
+
+        second = pool.submit(lambda: 2)
+        assert second.result(1000) == 2
+        deadline = time.monotonic() + 1.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert calls == [1, 2]
+        pool.shutdown()
+
+
 def test_pool_failure_callback_does_not_block_next_task():
     gate = threading.Event()
     order = []

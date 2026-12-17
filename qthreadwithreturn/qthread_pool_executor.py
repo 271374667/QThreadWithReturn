@@ -69,6 +69,7 @@ class QThreadPoolExecutor:
             initializer: 每个工作线程启动时调用的初始化函数。
             initargs: 传递给 initializer 的参数元组。
             max_pending_tasks: 尚未启动任务的最大排队数。`None` 表示不设上限。
+                设为 `0` 时仅允许当前有空闲 worker 的任务立即执行，其余提交会被拒绝。
 
         Raises:
             ValueError: 当 max_workers <= 0 时。
@@ -172,10 +173,15 @@ class QThreadPoolExecutor:
                     self._max_pending_tasks is not None
                     and len(self._pending_tasks) >= self._max_pending_tasks
             ):
-                raise RuntimeError(
-                    "task queue is full; increase max_pending_tasks or wait "
-                    "for queued work to start"
+                can_start_immediately = (
+                    self._running_workers < self._max_workers
+                    and not self._pending_tasks
                 )
+                if not can_start_immediately:
+                    raise RuntimeError(
+                        "task queue is full; increase max_pending_tasks or wait "
+                        "for queued work to start"
+                    )
             self._thread_counter += 1
             thread_name = None
             if self._thread_name_prefix:
@@ -375,6 +381,7 @@ class QThreadPoolExecutor:
             - 如果添加回调时池已完成，回调会立即执行
             - 多个回调按注册顺序依次执行
             - 池的自引用机制确保即使池是局部变量，也会等待回调执行完毕
+            - 回调列表会被保留：新提交的任务开启新批次，本批完成后已注册回调会再次执行
 
         Example:
             >>> pool = QThreadPoolExecutor(max_workers=2)
@@ -459,7 +466,9 @@ class QThreadPoolExecutor:
         """执行所有池级别完成回调。
 
         Note:
-            - 只执行一次，通过 _done_callbacks_executed 标志防止重复
+            - 每个批次的全部任务完成时执行一次，通过 _done_callbacks_executed
+              标志防止同一批次重复执行；新提交会开启新批次并重置该标志，
+              因此已注册回调会在每个新批次完成时再次执行
             - 在主线程（Qt应用存在时）或当前线程执行
         """
         with self._pool_lock:

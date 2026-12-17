@@ -47,7 +47,7 @@ def __init__(
 | `thread_name_prefix` | `str`                | `""`   | 线程名称前缀，用于调试和日志记录。最终格式为 `"{前缀}-Worker-{序号}"` |
 | `initializer`        | `Optional[Callable]` | `None` | 每个工作线程启动时调用的初始化函数，在任务执行前调用                  |
 | `initargs`           | `Tuple`              | `()`   | 传递给 `initializer` 的参数元组                                       |
-| `max_pending_tasks`  | `Optional[int]`      | `None` | 尚未启动任务的最大排队数；`None` 表示不设上限                         |
+| `max_pending_tasks`  | `Optional[int]`      | `None` | 尚未启动任务的最大排队数；`None` 表示不设上限；`0` 仅允许有空闲 worker 时立即执行 |
 
 ### 异常
 
@@ -204,7 +204,7 @@ Qt 后端回调会在主线程中执行；标准后端回调在完成线程中�
 - 所有活跃任务已完成
 - 所有待处理任务已处理
 
-可以注册多个回调，它们将按注册顺序执行。
+可以注册多个回调，它们将按注册顺序执行。回调列表会保留：新提交的任务开启新批次，该批次完成时已注册的池级回调会再次执行。
 
 #### 示例
 
