@@ -188,6 +188,35 @@ def test_as_completed_rejects_invalid_timeout(value, error):
             list(QThreadPoolExecutor.as_completed([future], timeout_ms=value))
 
 
+def test_callback_signature_validation_messages_and_varargs():
+    future = QThreadWithReturn(lambda: 42)
+
+    def invalid_done(result, *, required):
+        return result, required
+
+    with pytest.raises(ValueError) as exc_info:
+        future.add_done_callback(invalid_done)
+    message = str(exc_info.value)
+    assert "keyword-only" in message
+    assert "Cannot inspect" not in message
+
+    received = []
+    done_event = threading.Event()
+
+    def varargs_callback(*args):
+        received.append(args)
+        done_event.set()
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        done_future = QThreadWithReturn(lambda: 42)
+        done_future.add_done_callback(varargs_callback)
+        done_future.start()
+        assert done_future.result(1000) == 42
+        assert done_event.wait(1)
+
+    assert received == [(42,)]
+
+
 def test_callback_base_exception_is_isolated(capsys):
     seen = []
     failures = []

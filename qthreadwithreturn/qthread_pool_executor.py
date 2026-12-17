@@ -523,45 +523,45 @@ class QThreadPoolExecutor:
 
         try:
             sig = inspect.signature(callback)
-            params = list(sig.parameters.values())
-
-            # 过滤掉self参数（类方法的第一个参数）
-            if params and params[0].name == "self":
-                params = params[1:]
-
-            required_keyword_only = [
-                p.name
-                for p in params
-                if p.kind == p.KEYWORD_ONLY and p.default is p.empty
-            ]
-            if required_keyword_only:
-                raise ValueError(
-                    f"{name} has required keyword-only parameters: "
-                    + ", ".join(required_keyword_only)
-                )
-
-            # 计算必需参数的数量（没有默认值的参数）
-            required_param_count = len(
-                [
-                    p
-                    for p in params
-                    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-                       and p.default is p.empty
-                ]
-            )
-
-            # 检查是否有可变参数 (*args, **kwargs)
-            has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
-            has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
-
-            # 如果有可变参数，返回最小参数数量
-            if has_var_positional or has_var_keyword:
-                return required_param_count
-
-            return required_param_count
-
         except Exception as e:
             raise ValueError(f"Cannot inspect {name} signature: {e}") from e
+
+        params = list(sig.parameters.values())
+
+        # 过滤掉self参数（类方法的第一个参数）
+        if params and params[0].name == "self":
+            params = params[1:]
+
+        required_keyword_only = [
+            p.name
+            for p in params
+            if p.kind == p.KEYWORD_ONLY and p.default is p.empty
+        ]
+        if required_keyword_only:
+            raise ValueError(
+                f"{name} has required keyword-only parameters: "
+                + ", ".join(required_keyword_only)
+            )
+
+        positional_params = [
+            p
+            for p in params
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        required_param_count = len(
+            [p for p in positional_params if p.default is p.empty]
+        )
+
+        has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
+        has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
+
+        if has_var_positional and not positional_params:
+            return 1
+
+        if has_var_positional or has_var_keyword:
+            return required_param_count
+
+        return required_param_count
 
     def _call_failure_callbacks(self, exception: Exception) -> None:
         """执行所有任务失败回调。

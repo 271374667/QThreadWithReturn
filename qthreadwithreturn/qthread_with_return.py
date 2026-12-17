@@ -850,49 +850,52 @@ class QThreadWithReturn(QObject):
 
         try:
             sig = inspect.signature(callback)
-            params = list(sig.parameters.values())
+        except Exception as e:
+            raise ValueError(
+                f"Cannot inspect {callback_name} signature: {e}"
+            ) from e
 
-            # 过滤掉self参数（类方法的第一个参数）
-            if params and params[0].name == "self":
-                params = params[1:]
+        params = list(sig.parameters.values())
 
-            required_keyword_only = [
-                p.name
-                for p in params
-                if p.kind == p.KEYWORD_ONLY and p.default is p.empty
-            ]
-            if required_keyword_only:
-                raise ValueError(
-                    f"{callback_name} has required keyword-only parameters: "
-                    + ", ".join(required_keyword_only)
-                )
+        # 过滤掉self参数（类方法的第一个参数）
+        if params and params[0].name == "self":
+            params = params[1:]
 
-            # 计算必需参数的数量（没有默认值的参数）
-            required_param_count = len(
-                [
-                    p
-                    for p in params
-                    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-                       and p.default is p.empty
-                ]
+        required_keyword_only = [
+            p.name
+            for p in params
+            if p.kind == p.KEYWORD_ONLY and p.default is p.empty
+        ]
+        if required_keyword_only:
+            raise ValueError(
+                f"{callback_name} has required keyword-only parameters: "
+                + ", ".join(required_keyword_only)
             )
 
-            # 改进：检查是否有可变参数 (*args, **kwargs)
-            has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
-            has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
+        # 计算必需参数的数量（没有默认值的参数）
+        positional_params = [
+            p
+            for p in params
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        required_param_count = len(
+            [p for p in positional_params if p.default is p.empty]
+        )
 
-            # 如果有可变参数，允许任意数量的参数
-            if has_var_positional or has_var_keyword:
-                # 对于可变参数函数，返回所需的最小参数数量
-                return required_param_count
+        has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
+        has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
 
-            # Note: For failure_callback, we allow multiple parameters but will only pass the exception
-            # The validation should not restrict the parameter count, only ensure proper handling during execution
+        # 纯 *args 回调按单参数回调处理，使其能接收到结果/异常对象。
+        if has_var_positional and not positional_params:
+            return 1
 
+        if has_var_positional or has_var_keyword:
             return required_param_count
 
-        except Exception as e:
-            raise ValueError(f"Cannot inspect {callback_name} signature: {e}") from e
+        # Note: For failure_callback, we allow multiple parameters but will only pass the exception
+        # The validation should not restrict the parameter count, only ensure proper handling during execution
+
+        return required_param_count
 
     def _store_result_state(self, result: Any) -> bool:
         """Atomically store a successful terminal result."""
