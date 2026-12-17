@@ -168,6 +168,42 @@ def test_wait_from_main_thread_allows_start_timeout_to_fire(qapp_session):
         future.result(0)
 
 
+def test_cleanup_uses_delete_later_only_for_qt_backend():
+    class FakeQtObject:
+        def __init__(self):
+            self.deleted = 0
+
+        def deleteLater(self):
+            self.deleted += 1
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=object()):
+        standard_future = QThreadWithReturn(lambda: 1)
+        standard_future._use_qt_mode = False
+        standard_worker = FakeQtObject()
+        standard_thread = FakeQtObject()
+        standard_future._worker = standard_worker
+        standard_future._thread = standard_thread
+        standard_future._perform_delayed_cleanup()
+
+        assert standard_worker.deleted == 0
+        assert standard_thread.deleted == 0
+        assert standard_future._worker is None
+        assert standard_future._thread is None
+
+        qt_future = QThreadWithReturn(lambda: 1)
+        qt_future._use_qt_mode = True
+        qt_worker = FakeQtObject()
+        qt_thread = FakeQtObject()
+        qt_future._worker = qt_worker
+        qt_future._thread = qt_thread
+        qt_future._perform_delayed_cleanup()
+
+        assert qt_worker.deleted == 1
+        assert qt_thread.deleted == 1
+        assert qt_future._worker is None
+        assert qt_future._thread is None
+
+
 def test_cancelled_false_when_cancel_requested_after_success():
     with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
         future = QThreadWithReturn(lambda: 1)

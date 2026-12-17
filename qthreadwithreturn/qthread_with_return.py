@@ -169,6 +169,7 @@ class QThreadWithReturn(QObject):
 
         # SECURITY FIX: Cleanup re-entry protection
         self._cleanup_in_progress: bool = False
+        self._cleanup_scheduled: bool = False
         self._cleanup_lock: threading.Lock = threading.Lock()
         self._cancel_lock: threading.Lock = threading.Lock()
 
@@ -553,8 +554,11 @@ class QThreadWithReturn(QObject):
         if self._is_finished:
             app = QApplication.instance()
             if app is not None and threading.current_thread() == threading.main_thread():
-                if self._use_qt_mode and self._thread is not None and self._thread.isRunning():
-                    self._thread.wait()
+                thread = self._thread
+                if self._use_qt_mode and thread is not None:
+                    with contextlib.suppress(RuntimeError, AttributeError):
+                        if thread.isRunning():
+                            thread.wait()
                 self._cleanup_timeout_timer()
                 app.processEvents()
             if self._exception:
@@ -599,6 +603,10 @@ class QThreadWithReturn(QObject):
 
         if app is not None and threading.current_thread() == threading.main_thread():
             self._cleanup_timeout_timer()
+            # Deliver any queued completion notification before returning so
+            # callbacks are scheduled while a live reference to this future
+            # still exists (matches the already-finished fast path above).
+            app.processEvents()
 
         # Final state checks after wait
         # Check exception first to allow timeout errors to propagate correctly
@@ -656,8 +664,15 @@ class QThreadWithReturn(QObject):
         if self._is_finished or self._thread_really_finished or self._is_force_stopped:
             return False
         if self._use_qt_mode:
-            return self._thread is not None and self._thread.isRunning()
-        return self._python_thread is not None and self._python_thread.is_alive()
+            thread = self._thread
+            if thread is None:
+                return False
+            try:
+                return thread.isRunning()
+            except (RuntimeError, AttributeError):
+                return False
+        python_thread = self._python_thread
+        return python_thread is not None and python_thread.is_alive()
 
     def done(self) -> bool:
         """检查任务是否已完成。
@@ -1129,6 +1144,10 @@ class QThreadWithReturn(QObject):
             for callback, callback_params in callbacks:
                 self._schedule_failure_callback(callback, value, callback_params)
 
+        # If the Qt thread already exited before its queued completion signal
+        # was delivered, cleanup can now run safely after callbacks are queued.
+        if self._thread_really_finished:
+            self._schedule_cleanup()
         return True
 
     def _on_stopped(self) -> None:
@@ -1149,85 +1168,30 @@ class QThreadWithReturn(QObject):
         if self._cancel_requested and not self._is_finished:
             self._on_stopped()
 
-        # CRITICAL FIX: Defer signal disconnection to allow queued _on_finished() to execute
-        # The issue: _on_thread_finished() is called first, disconnecting worker signals
-        # before the queued _on_finished() slot can run, breaking all callbacks.
-        # Solution: Use QTimer to defer cleanup, ensuring _on_finished() executes first.
+        # CRITICAL FIX: Defer signal disconnection until the queued completion
+        # signal has been dispatched. Otherwise cleanup can disconnect the
+        # worker before _on_finished() runs and silently drop done callbacks.
+        if self._use_qt_mode and QApplication.instance() is not None:
+            if self._terminal_dispatched:
+                self._schedule_cleanup()
+        else:
+            self._schedule_cleanup()
 
+    def _schedule_cleanup(self) -> None:
+        """Schedule resource cleanup at most once."""
+        if self._cleanup_scheduled:
+            return
+        self._cleanup_scheduled = True
         app = QApplication.instance()
         if app is not None and self._use_qt_mode:
-            # Defer cleanup by 50ms to ensure queued _on_finished() AND callbacks complete
-            # This is safe because the thread has already finished
-            # Need enough time for: _on_finished() → callback scheduling → callback execution
+            # Give queued completion/callback timers time to run first.
             QTimer.singleShot(50, self._perform_delayed_cleanup)
         else:
-            # No Qt app - no event loop, safe to cleanup immediately
             self._perform_delayed_cleanup()
 
     def _perform_delayed_cleanup(self) -> None:
         """Execute cleanup after ensuring _on_finished() has completed"""
-        # COUNTER LOCK FIX: Don't disconnect pool connection
-        # The pool manages its own connection lifecycle, and disconnecting it here
-        # prevents the pool's completion handler from being called
-
-        # Fix #7: Remove unnecessary signal disconnection to eliminate C++ warnings
-        # Class-level signals (finished_signal, result_ready_signal) are automatically
-        # disconnected by Qt when the object is destroyed via deleteLater().
-        # Attempting to disconnect signals with no connections causes Qt C++ warnings
-        # that cannot be suppressed by Python's contextlib.suppress.
-        # Pool connections are already explicitly disconnected at line 226.
-        # Worker signal disconnection is handled separately below (lines 1248-1253).
-
-        # 确保在线程真正完成时清理所有资源
         self._cleanup_resources()
-
-        # Fix #6: Replace deleteLater() with mode-aware cleanup
-
-        # A QApplication may exist while this Future intentionally uses the
-        # standard backend (for example, start() called from a worker thread).
-        # Only Qt-owned objects may be deferred with deleteLater().
-        has_qt_app = QApplication.instance() is not None and self._use_qt_mode
-
-        # 清理对象引用
-        if self._worker:
-            # 只有当信号实际连接时才尝试断开
-            if self._signals_connected:
-                # 使用 warnings 模块抑制 RuntimeWarning
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._worker._finished_signal.disconnect()
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._worker._error_signal.disconnect()
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._worker._stopped_signal.disconnect()
-            # 清理worker的父级回调引用
-            if hasattr(self._worker, "_parent_result_callback"):
-                self._worker._parent_result_callback = None
-            if hasattr(self._worker, "_parent_error_callback"):
-                self._worker._parent_error_callback = None
-
-            # Mode-aware cleanup: only use deleteLater() in Qt mode
-            if has_qt_app:
-                with contextlib.suppress(RuntimeError, AttributeError):
-                    self._worker.deleteLater()
-            self._worker = None
-
-        if self._thread:
-            # 只有当信号实际连接时才尝试断开
-            if self._signals_connected:
-                # 使用 warnings 模块抑制 RuntimeWarning
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._thread.started.disconnect()
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._thread.finished.disconnect()
-            # Mode-aware cleanup: only use deleteLater() in Qt mode
-            if has_qt_app:
-                with contextlib.suppress(RuntimeError, AttributeError):
-                    self._thread.deleteLater()
-            self._thread = None
 
     def _wait_qt_thread_with_events(
             self, thread: Optional[QThread], timeout_ms: float
@@ -1375,15 +1339,17 @@ class QThreadWithReturn(QObject):
             with contextlib.suppress(Exception):
                 python_timer.cancel()
 
-        if self._timeout_timer:
-            # 确保定时器完全停止
-            if self._timeout_timer.isActive():
-                self._timeout_timer.stop()
-            # 断开所有信号连接
+        timeout_timer = self._timeout_timer
+        self._timeout_timer = None
+        if timeout_timer is not None:
+            with contextlib.suppress(Exception):
+                if timeout_timer.isActive():
+                    timeout_timer.stop()
             with contextlib.suppress(RuntimeError, TypeError):
-                self._timeout_timer.timeout.disconnect()
-            self._timeout_timer.deleteLater()
-            self._timeout_timer = None
+                timeout_timer.timeout.disconnect()
+            if QApplication.instance() is not None and self._use_qt_mode:
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    timeout_timer.deleteLater()
 
     def _clear_callbacks(self) -> None:
         """Fix #2: Clear callback references to break circular refs"""
@@ -1397,15 +1363,26 @@ class QThreadWithReturn(QObject):
         if not hasattr(self, "_cleanup_lock"):
             return  # Object being destroyed, skip cleanup
 
-        # Non-blocking check: if cleanup already in progress, skip
-        if not self._cleanup_lock.acquire(blocking=False):
-            return  # Another thread is cleaning up
+        if not self._cleanup_lock.acquire(timeout=1.0):
+            print(
+                "Warning: Cleanup lock acquisition timed out; cleanup skipped",
+                file=sys.stderr,
+            )
+            return
 
         try:
             # Re-entry guard: check if cleanup already completed
             if self._cleanup_in_progress:
                 return
             self._cleanup_in_progress = True
+
+            # Snapshot and detach references first so concurrent readers never
+            # observe a half-cleared object graph.
+            worker = getattr(self, "_worker", None)
+            thread = getattr(self, "_thread", None)
+            self._worker = None
+            self._thread = None
+            self._python_thread = None
 
             # 1. 清理超时定时器
             self._cleanup_timeout_timer()
@@ -1457,66 +1434,56 @@ class QThreadWithReturn(QObject):
                 ):
                     self._ensure_completion_event().set()
 
-            # 4. 断开 worker 信号（force_stop 特别重要）
-            if hasattr(self, "_worker") and self._worker is not None:
+            # 4. 断开 worker 信号并清理父级回调引用
+            if worker is not None:
                 if self._signals_connected:
-                    # 使用 warnings 模块抑制 RuntimeWarning
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", RuntimeWarning)
-                        with contextlib.suppress(RuntimeError, TypeError):
-                            self._worker._finished_signal.disconnect()
-                        with contextlib.suppress(RuntimeError, TypeError):
-                            self._worker._error_signal.disconnect()
+                        for signal_name in (
+                                "_finished_signal",
+                                "_error_signal",
+                                "_stopped_signal",
+                        ):
+                            signal = getattr(worker, signal_name, None)
+                            if signal is not None:
+                                with contextlib.suppress(RuntimeError, TypeError):
+                                    signal.disconnect()
 
-                # 清理回调引用
-                if hasattr(self._worker, "_parent_result_callback"):
-                    self._worker._parent_result_callback = None
-                if hasattr(self._worker, "_parent_error_callback"):
-                    self._worker._parent_error_callback = None
                 for callback_name in (
+                        "_parent_result_callback",
+                        "_parent_error_callback",
                         "_parent_stopped_callback",
                         "_parent_state_result_callback",
                         "_parent_state_error_callback",
                         "_parent_state_stopped_callback",
                 ):
-                    if hasattr(self._worker, callback_name):
-                        setattr(self._worker, callback_name, None)
+                    if hasattr(worker, callback_name):
+                        setattr(worker, callback_name, None)
 
             # 5. 断开 thread 信号
-            if hasattr(self, "_thread") and self._thread is not None and self._signals_connected:
+            if thread is not None and self._signals_connected:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._thread.started.disconnect()
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        self._thread.finished.disconnect()
+                    for signal_name in ("started", "finished"):
+                        signal = getattr(thread, signal_name, None)
+                        if signal is not None:
+                            with contextlib.suppress(RuntimeError, TypeError):
+                                signal.disconnect()
 
-            # STACK OVERFLOW FIX: REMOVED processEvents() loop
-            # The processEvents() calls here cause cascading cross-instance recursion:
-            # _cleanup_resources() → processEvents() → _perform_delayed_cleanup() → _cleanup_resources() → ...
-            # With 1000 concurrent tasks, this creates infinite recursion and stack overflow.
-            # Qt's event loop will naturally process deleteLater() calls without explicit forcing.
-
-            app = QApplication.instance()
-
-            # 7. 延迟清理 Qt 对象
-            if app is not None:
-                if hasattr(self, "_worker") and self._worker is not None:
+            # 6. 延迟清理 Qt 对象（仅 Qt 后端拥有这些对象的生命周期）
+            # A QApplication may exist while this Future intentionally uses the
+            # standard backend (for example, start() called from a worker thread).
+            # Only Qt-owned objects may be deferred with deleteLater().
+            has_qt_app = QApplication.instance() is not None and self._use_qt_mode
+            if has_qt_app:
+                if worker is not None:
                     with contextlib.suppress(RuntimeError, AttributeError):
-                        self._worker.deleteLater()
-                if hasattr(self, "_thread") and self._thread is not None:
+                        worker.deleteLater()
+                if thread is not None:
                     with contextlib.suppress(RuntimeError, AttributeError):
-                        self._thread.deleteLater()
+                        thread.deleteLater()
 
-            # 8. 清除 Python 引用
-            self._worker = None
-            self._thread = None
-            self._python_thread = None
-
-            # 9. 清除回调引用（只在 force_stop 时）
-            # CRITICAL: Do NOT clear callbacks here during normal completion!
-            # Callbacks are captured in QTimer closures and clearing them serves no purpose.
-            # Only clear in early-cancel paths where callbacks won't execute.
+            # 7. 清除回调引用（只在 force_stop 时）
             if self._is_force_stopped:
                 with self._callbacks_lock:
                     self._done_callbacks.clear()
