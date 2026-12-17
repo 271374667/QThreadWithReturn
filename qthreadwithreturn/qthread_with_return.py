@@ -727,12 +727,21 @@ class QThreadWithReturn(QObject):
             python_thread.join(None if timeout_ms < 0 else timeout_ms / 1000.0)
             result = not python_thread.is_alive()
         else:
+            thread = self._thread
             try:
-                if self._thread and self._thread.isRunning():
-                    if timeout_ms < 0:
-                        result = self._thread.wait()
+                if thread is not None and thread.isRunning():
+                    app = QApplication.instance()
+                    if (
+                            app is not None
+                            and threading.current_thread() == threading.main_thread()
+                    ):
+                        result = self._wait_qt_thread_with_events(
+                            thread, timeout_ms
+                        )
+                    elif timeout_ms < 0:
+                        result = thread.wait()
                     else:
-                        result = self._thread.wait(max(0, int(timeout_ms)))
+                        result = thread.wait(max(0, int(timeout_ms)))
                 else:
                     result = self._thread_really_finished or self._is_finished
             except Exception:
@@ -745,8 +754,11 @@ class QThreadWithReturn(QObject):
                 self._thread_really_finished or not self.running()
             )
 
-        if result and self._use_qt_mode and self._thread is not None:
-            self._thread_really_finished = not self._thread.isRunning()
+        if result and self._use_qt_mode:
+            thread = self._thread
+            if thread is not None:
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    self._thread_really_finished = not thread.isRunning()
 
         app = QApplication.instance()
         if result and app is not None and threading.current_thread() == threading.main_thread():

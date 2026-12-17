@@ -5,7 +5,7 @@ import time
 from unittest.mock import patch
 
 import pytest
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer
 
 from qthreadwithreturn import QThreadPoolExecutor, QThreadWithReturn
 
@@ -145,6 +145,27 @@ def test_qt_thread_wait_with_events_pumps_event_loop(qapp_session):
     finally:
         release.set()
         future.wait(1000)
+
+
+def test_wait_from_main_thread_allows_start_timeout_to_fire(qapp_session):
+    def cooperative_task():
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if QThread.currentThread().isInterruptionRequested():
+                return "interrupted"
+            time.sleep(0.01)
+        return "done"
+
+    future = QThreadWithReturn(cooperative_task)
+    future.start(100)
+    started = time.monotonic()
+    assert future.wait() is True
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.6
+    assert future.done() is True
+    with pytest.raises(TimeoutError):
+        future.result(0)
 
 
 def test_cancelled_false_when_cancel_requested_after_success():
