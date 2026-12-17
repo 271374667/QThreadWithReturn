@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtWidgets import QApplication
 
 from qthreadwithreturn import QThreadPoolExecutor, QThreadWithReturn
 
@@ -166,6 +167,68 @@ def test_wait_from_main_thread_allows_start_timeout_to_fire(qapp_session):
     assert future.done() is True
     with pytest.raises(TimeoutError):
         future.result(0)
+
+
+def test_late_callbacks_are_not_retained():
+    done = []
+    failures = []
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        success = QThreadWithReturn(lambda: 3)
+        success.start()
+        assert success.result(1000) == 3
+        success.add_done_callback(lambda result: done.append(result))
+        assert done == [3]
+        assert success._done_callbacks == []
+
+        success.add_failure_callback(lambda exc: failures.append(exc))
+        assert success._failure_callbacks == []
+        assert failures == []
+
+        failed = QThreadWithReturn(lambda: 1 / 0)
+        failed.start()
+        with pytest.raises(ZeroDivisionError):
+            failed.result(1000)
+        failed.add_done_callback(lambda result: done.append(result))
+        assert failed._done_callbacks == []
+        assert done == [3]
+
+        failed.add_failure_callback(lambda exc: failures.append(exc))
+        assert len(failures) == 1
+        assert isinstance(failures[0], ZeroDivisionError)
+        assert failed._failure_callbacks == []
+
+
+def test_late_done_callback_from_background_runs_on_main_thread(qapp_session):
+    main_ident = threading.get_ident()
+    future = QThreadWithReturn(lambda: "ok")
+    future.start()
+    assert future.result(timeout_ms=1000) == "ok"
+
+    deadline = time.monotonic() + 1.0
+    while not future._done_callbacks_dispatched and time.monotonic() < deadline:
+        qapp_session.processEvents()
+        time.sleep(0.005)
+    assert future._done_callbacks_dispatched is True
+
+    called = []
+    called_event = threading.Event()
+
+    def late_callback(result):
+        called.append((result, threading.get_ident()))
+        called_event.set()
+
+    adder = threading.Thread(target=lambda: future.add_done_callback(late_callback))
+    adder.start()
+    adder.join(1)
+
+    deadline = time.monotonic() + 1.0
+    while not called_event.is_set() and time.monotonic() < deadline:
+        QApplication.instance().processEvents()
+        time.sleep(0.005)
+
+    assert called_event.is_set()
+    assert called == [("ok", main_ident)]
 
 
 def test_cleanup_uses_delete_later_only_for_qt_backend():

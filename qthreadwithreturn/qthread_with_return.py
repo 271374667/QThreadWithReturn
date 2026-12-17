@@ -58,6 +58,57 @@ def _validate_timeout_ms(timeout_ms: float, name: str = "timeout_ms") -> float:
     return normalized
 
 
+class _MainThreadDispatcher(QObject):
+    """Queued callback dispatcher owned by the Qt main thread."""
+
+    _dispatch_signal = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._dispatch_signal.connect(self._run, Qt.QueuedConnection)
+
+    def _run(self, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            print(f"Error in main-thread dispatched callback: {exc}", file=sys.stderr)
+
+    def dispatch(self, fn: Callable[[], None]) -> None:
+        self._dispatch_signal.emit(fn)
+
+
+_MAIN_DISPATCHER: Optional[_MainThreadDispatcher] = None
+_MAIN_DISPATCHER_LOCK = threading.Lock()
+
+
+def _ensure_main_dispatcher() -> Optional[_MainThreadDispatcher]:
+    """Create the main-thread dispatcher lazily on the main thread."""
+    global _MAIN_DISPATCHER
+    if _MAIN_DISPATCHER is not None:
+        return _MAIN_DISPATCHER
+    if threading.current_thread() != threading.main_thread():
+        return None
+    with _MAIN_DISPATCHER_LOCK:
+        if _MAIN_DISPATCHER is None and QApplication.instance() is not None:
+            _MAIN_DISPATCHER = _MainThreadDispatcher()
+    return _MAIN_DISPATCHER
+
+
+def _dispatch_to_main_thread(fn: Callable[[], None]) -> bool:
+    """Schedule *fn* on the Qt main thread, returning True when accepted."""
+    app = QApplication.instance()
+    if app is None:
+        return False
+    if threading.current_thread() == threading.main_thread():
+        QTimer.singleShot(0, fn)
+        return True
+    dispatcher = _MAIN_DISPATCHER
+    if dispatcher is None:
+        return False
+    dispatcher.dispatch(fn)
+    return True
+
+
 class QThreadWithReturn(QObject):
     """带返回值的 Qt 线程类。
 
@@ -232,17 +283,21 @@ class QThreadWithReturn(QObject):
         """
         param_count = self._validate_callback(callback, "done_callback")
         call_now = False
+        call_result = None
         with self._callbacks_lock:
-            self._done_callbacks.append((callback, param_count))
-            call_now = (
-                self._done_callbacks_dispatched
-                and self._is_finished
-                and not self._is_cancelled
-                and not self._is_force_stopped
-                and self._exception is None
-            )
+            if not self._done_callbacks_dispatched:
+                self._done_callbacks.append((callback, param_count))
+            else:
+                call_now = (
+                    self._is_finished
+                    and not self._is_cancelled
+                    and not self._is_force_stopped
+                    and self._exception is None
+                )
+                if call_now:
+                    call_result = self._result
         if call_now:
-            self._schedule_done_callback(callback, self._result, param_count)
+            self._schedule_done_callback(callback, call_result, param_count)
 
     def add_failure_callback(self, callback: Callable) -> None:
         """添加任务失败后的回调函数。
@@ -269,15 +324,21 @@ class QThreadWithReturn(QObject):
         """
         param_count = self._validate_callback(callback, "failure_callback")
         call_now = False
+        call_exception = None
         with self._callbacks_lock:
-            self._failure_callbacks.append((callback, param_count))
-            call_now = (
-                self._failure_callbacks_dispatched
-                and self._is_finished
-                and self._exception is not None
-            )
+            if not self._failure_callbacks_dispatched:
+                self._failure_callbacks.append((callback, param_count))
+            else:
+                call_now = (
+                    self._is_finished
+                    and self._exception is not None
+                    and not self._is_cancelled
+                    and not self._is_force_stopped
+                )
+                if call_now:
+                    call_exception = self._exception
         if call_now:
-            self._schedule_failure_callback(callback, self._exception, param_count)
+            self._schedule_failure_callback(callback, call_exception, param_count)
 
     add_exception_callback = add_failure_callback  # 别名
 
@@ -445,6 +506,7 @@ class QThreadWithReturn(QObject):
 
         try:
             if use_qt_mode:
+                _ensure_main_dispatcher()
                 self._thread = QThread()
                 if self._thread_name:
                     self._thread.setObjectName(self._thread_name)
@@ -946,20 +1008,15 @@ class QThreadWithReturn(QObject):
     ) -> None:
         """Schedule one successful callback in the selected backend."""
         app = QApplication.instance()
-        if (
-                app is not None
-                and self._use_qt_mode
-                and threading.current_thread() == threading.main_thread()
-        ):
-            QTimer.singleShot(
-                0,
+        if app is not None and self._use_qt_mode:
+            if _dispatch_to_main_thread(
                 lambda r=result, cb=callback, cp=param_count:
-                self._execute_callback_safely(cb, r, cp, "done_callback"),
-            )
-        else:
-            self._execute_callback_safely(
-                callback, result, param_count, "done_callback"
-            )
+                self._execute_callback_safely(cb, r, cp, "done_callback")
+            ):
+                return
+        self._execute_callback_safely(
+            callback, result, param_count, "done_callback"
+        )
 
     def _execute_callback_safely(
             self, callback: Callable, result: Any, param_count: int, callback_name: str
@@ -1026,20 +1083,15 @@ class QThreadWithReturn(QObject):
     ) -> None:
         """Schedule one failure callback in the selected backend."""
         app = QApplication.instance()
-        if (
-                app is not None
-                and self._use_qt_mode
-                and threading.current_thread() == threading.main_thread()
-        ):
-            QTimer.singleShot(
-                0,
+        if app is not None and self._use_qt_mode:
+            if _dispatch_to_main_thread(
                 lambda exc=exception, cb=callback, cp=param_count:
-                self._execute_failure_callback_safely(cb, exc, cp),
-            )
-        else:
-            self._execute_failure_callback_safely(
-                callback, exception, param_count
-            )
+                self._execute_failure_callback_safely(cb, exc, cp)
+            ):
+                return
+        self._execute_failure_callback_safely(
+            callback, exception, param_count
+        )
 
     def _execute_failure_callback(self, exception: Exception) -> None:
         """在主线程中执行失败回调"""
