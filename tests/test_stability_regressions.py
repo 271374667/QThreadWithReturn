@@ -169,6 +169,25 @@ def test_wait_from_main_thread_allows_start_timeout_to_fire(qapp_session):
         future.result(0)
 
 
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        (True, TypeError),
+        ("100", TypeError),
+        (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+    ],
+)
+def test_as_completed_rejects_invalid_timeout(value, error):
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: 1)
+        future.start()
+        assert future.result(1000) == 1
+        with pytest.raises(error):
+            list(QThreadPoolExecutor.as_completed([future], timeout_ms=value))
+
+
 def test_callback_base_exception_is_isolated(capsys):
     seen = []
     failures = []

@@ -13,7 +13,7 @@ from typing import Callable, Optional, Iterable, Iterator, Set, Tuple
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
-from qthreadwithreturn.qthread_with_return import QThreadWithReturn
+from qthreadwithreturn.qthread_with_return import QThreadWithReturn, _validate_timeout_ms
 
 
 class QThreadPoolExecutor:
@@ -613,6 +613,7 @@ class QThreadPoolExecutor:
         Raises:
             TimeoutError: 如果在超时时间内没有 Future 完成。
             TypeError: 如果 timeout_ms 不是数字类型。
+            ValueError: 如果 timeout_ms 不是有限数值。
 
         Example:
             >>> futures = [pool.submit(task, i) for i in range(5)]
@@ -620,11 +621,8 @@ class QThreadPoolExecutor:
             ...     result = future.result()
             ...     print(f"Task completed with result: {result}")
         """
-        # 验证 timeout_ms 参数类型
-        if not isinstance(timeout_ms, (int, float)):
-            raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
+        timeout_ms = _validate_timeout_ms(timeout_ms)
 
-        # 转换为整数毫秒
         futures = set(fs)
         if not futures:
             return
