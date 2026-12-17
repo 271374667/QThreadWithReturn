@@ -169,6 +169,34 @@ def test_wait_from_main_thread_allows_start_timeout_to_fire(qapp_session):
         future.result(0)
 
 
+def test_callback_base_exception_is_isolated(capsys):
+    seen = []
+    failures = []
+    event = threading.Event()
+
+    def bad_done(result):
+        raise SystemExit("callback exit")
+
+    def good_done(result):
+        seen.append(result)
+        event.set()
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: 5)
+        future.add_done_callback(bad_done)
+        future.add_done_callback(good_done)
+        future.add_failure_callback(lambda exc: failures.append(exc))
+        future.start()
+
+        assert event.wait(1)
+        assert future.result(0) == 5
+        assert seen == [5]
+        assert failures == []
+
+    captured = capsys.readouterr()
+    assert "Error in done_callback" in captured.err
+
+
 def test_late_callbacks_are_not_retained():
     done = []
     failures = []

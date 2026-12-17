@@ -957,7 +957,7 @@ class QThreadWithReturn(QObject):
         for callback in callbacks:
             try:
                 callback()
-            except Exception as e:
+            except BaseException as e:
                 print(f"Error in internal completion callback: {e}", file=sys.stderr)
 
     def _notify_completion(self) -> None:
@@ -971,7 +971,7 @@ class QThreadWithReturn(QObject):
         if internal_callbacks is None:
             return
         self._run_internal_completion_callbacks(internal_callbacks)
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(BaseException):
             self.finished_signal.emit()
 
     def _on_finished(self, result: Any) -> None:
@@ -1027,7 +1027,7 @@ class QThreadWithReturn(QObject):
                 self._call_callback_with_result(
                     callback, result, param_count, callback_name
                 )
-        except Exception as e:
+        except BaseException as e:
             print(f"Error in {callback_name}: {e}", file=sys.stderr)
 
     def _execute_done_callback(self, result: Any) -> None:
@@ -1045,9 +1045,9 @@ class QThreadWithReturn(QObject):
                             callback_params,
                             "done_callback",
                         )
-                    except Exception as e:
+                    except BaseException as e:
                         print(f"Error in done callback: {e}", file=sys.stderr)
-        except Exception as e:
+        except BaseException as e:
             print(f"Error executing done callbacks: {e}", file=sys.stderr)
 
     def _on_error(self, exception: BaseException) -> None:
@@ -1093,7 +1093,7 @@ class QThreadWithReturn(QObject):
             callback, exception, param_count
         )
 
-    def _execute_failure_callback(self, exception: Exception) -> None:
+    def _execute_failure_callback(self, exception: BaseException) -> None:
         """在主线程中执行失败回调"""
         try:
             if self._failure_callbacks and not self._is_cancelled and not self._is_force_stopped:
@@ -1107,13 +1107,13 @@ class QThreadWithReturn(QObject):
                             callback()
                         else:
                             callback(exception)
-                    except Exception as e:
+                    except BaseException as e:
                         print(f"Error in failure callback: {e}", file=sys.stderr)
-        except Exception as e:
+        except BaseException as e:
             print(f"Error executing failure callbacks: {e}", file=sys.stderr)
 
     def _execute_failure_callback_safely(
-            self, callback: Callable, exception: Exception, param_count: int
+            self, callback: Callable, exception: BaseException, param_count: int
     ) -> None:
         """安全执行失败回调函数（避免竞态条件）"""
         try:
@@ -1124,7 +1124,7 @@ class QThreadWithReturn(QObject):
                 else:
                     # 多参数情况：只传递异常作为第一个参数，其他参数使用默认值
                     callback(exception)
-        except Exception as e:
+        except BaseException as e:
             print(f"Error in failure callback: {e}", file=sys.stderr)
 
     def _claim_terminal_dispatch(self):
@@ -1182,11 +1182,11 @@ class QThreadWithReturn(QObject):
             self._run_internal_completion_callbacks(internal_callbacks)
 
         if outcome == "success":
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(BaseException):
                 self.result_ready_signal.emit(value)
 
         if internal_callbacks is not None:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(BaseException):
                 self.finished_signal.emit()
 
         if outcome == "success":

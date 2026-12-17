@@ -431,7 +431,7 @@ class QThreadPoolExecutor:
         def safe_callback():
             try:
                 callback()
-            except Exception as e:
+            except BaseException as e:
                 print(f"Error in pool done callback: {e}", file=sys.stderr)
 
         if (
@@ -572,7 +572,7 @@ class QThreadPoolExecutor:
                     def safe_callback(cb=callback):
                         try:
                             cb()
-                        except Exception as e:
+                        except BaseException as e:
                             print(f"Error in pool failure callback: {e}", file=sys.stderr)
 
                     QTimer.singleShot(0, safe_callback)
@@ -582,7 +582,7 @@ class QThreadPoolExecutor:
                     def safe_callback_with_exc(e=exception, cb=callback):
                         try:
                             cb(e)
-                        except Exception as err:
+                        except BaseException as err:
                             print(f"Error in pool failure callback: {err}", file=sys.stderr)
 
                     QTimer.singleShot(0, safe_callback_with_exc)
@@ -594,7 +594,7 @@ class QThreadPoolExecutor:
                         callback()
                     else:
                         callback(exception)
-            except Exception as e:
+            except BaseException as e:
                 print(f"Error in pool failure callback: {e}", file=sys.stderr)
 
     @staticmethod
