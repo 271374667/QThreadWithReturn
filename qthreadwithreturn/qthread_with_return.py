@@ -317,25 +317,27 @@ class QThreadWithReturn(QObject):
         # A running Python callable cannot be stopped safely. Record a request,
         # keep the task non-terminal, and only publish cancellation after the
         # callable has really returned (or a Qt thread was actually terminated).
-        if self._worker:
-            self._worker._should_stop = True
+        worker = self._worker
+        if worker is not None:
+            worker._should_stop = True
 
-        if self._use_qt_mode and self._thread and self._thread.isRunning():
-            self._thread.requestInterruption()
+        thread = self._thread
+        if self._use_qt_mode and thread is not None and thread.isRunning():
+            thread.requestInterruption()
             if force_stop:
-                if self._thread.wait(100):
+                if thread.wait(100):
                     self._store_stopped_state(force_stopped=False)
-                    self._notify_completion()
+                    self._dispatch_terminal()
                     self._thread_really_finished = True
-                    return True
+                    return self.cancelled()
 
                 with contextlib.suppress(AttributeError, RuntimeError):
-                    self._thread.quit()
-                    if self._thread.wait(200):
+                    thread.quit()
+                    if thread.wait(200):
                         self._store_stopped_state(force_stopped=False)
-                        self._notify_completion()
+                        self._dispatch_terminal()
                         self._thread_really_finished = True
-                        return True
+                        return self.cancelled()
 
                 with contextlib.suppress(AttributeError, RuntimeError):
                     if _warn_on_terminate:
@@ -345,8 +347,8 @@ class QThreadWithReturn(QObject):
                             RuntimeWarning,
                             stacklevel=2,
                         )
-                    self._thread.terminate()
-                    terminated = self._thread.wait(2000)
+                    thread.terminate()
+                    terminated = thread.wait(2000)
                     if not terminated:
                         print(
                             "Warning: Thread did not terminate after 2 seconds; "
@@ -355,10 +357,10 @@ class QThreadWithReturn(QObject):
                         )
                         return True
                     self._store_stopped_state(force_stopped=True)
-                    self._notify_completion()
+                    self._dispatch_terminal()
                     self._thread_really_finished = True
 
-        return True
+        return self.cancelled()
 
     def start(self, timeout_ms: int = -1) -> None:
         """启动线程执行任务。
@@ -672,7 +674,9 @@ class QThreadWithReturn(QObject):
             bool: 如果任务被取消返回 True。
         """
         return self._is_cancelled or (
-            self._cancel_requested and self._terminal_exception_on_stop is None
+            self._cancel_requested
+            and not self._is_finished
+            and self._terminal_exception_on_stop is None
         )
 
     def wait(self, timeout_ms: int = -1, force_stop: bool = False) -> bool:

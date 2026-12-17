@@ -124,6 +124,17 @@ def test_done_callback_can_shutdown_pool_without_deadlock():
         assert future.result(0) == 1
 
 
+def test_cancelled_false_when_cancel_requested_after_success():
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: 1)
+        future._started = True
+        future._is_finished = True
+        future._cancel_requested = True
+        future._result = 1
+
+        assert future.cancelled() is False
+
+
 def test_timeout_terminal_not_overwritten_by_late_result():
     done = []
     failures = []
