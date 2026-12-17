@@ -262,7 +262,7 @@ future = pool.submit(lambda: 1/0)  # 触发两个回调
 @staticmethod
 def as_completed(
     fs: Iterable["QThreadWithReturn"],
-    timeout_ms: int = -1
+    timeout_ms: float = -1
 ) -> Iterator["QThreadWithReturn"]:
 ```
 
@@ -273,7 +273,7 @@ def as_completed(
 | 参数         | 类型                            | 默认值 | 描述                               |
 | ------------ | ------------------------------- | ------ | ---------------------------------- |
 | `fs`         | `Iterable["QThreadWithReturn"]` | 必需   | QThreadWithReturn 对象的可迭代集合 |
-| `timeout_ms` | `int`                           | `-1`   | 等待的最大毫秒数。`<0` 表示无超时，`0` 表示立即检查 |
+| `timeout_ms` | `float`                         | `-1`   | 等待的最大毫秒数。`<0` 表示无超时，`0` 表示立即检查；必须为有限数值 |
 
 #### 返回值
 
@@ -282,7 +282,8 @@ def as_completed(
 #### 异常
 
 - `TimeoutError`：如果在超时时间内没有 Future 完成
-- `TypeError`：如果 `timeout_ms` 不是数字类型
+- `TypeError`：如果 `timeout_ms` 不是数字类型（包括 `bool`）
+- `ValueError`：如果 `timeout_ms` 为 `NaN` 或无穷大
 
 #### 示例
 

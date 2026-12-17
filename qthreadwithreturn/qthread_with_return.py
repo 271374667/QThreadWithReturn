@@ -549,7 +549,7 @@ class QThreadWithReturn(QObject):
                 if timeout_ms >= 0:
                     self._python_timeout_timer = threading.Timer(
                         max(0.001, timeout_ms / 1000.0), self._on_timeout
-                    )  # noqa: E501
+                    )
                     self._python_timeout_timer.daemon = True
                     self._python_timeout_timer.start()
 

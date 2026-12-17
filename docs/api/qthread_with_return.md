@@ -109,25 +109,26 @@ thread = QThreadWithReturn(
 ### start()
 
 ```python
-def start(self, timeout_ms: int = -1) -> None
+def start(self, timeout_ms: float = -1) -> None
 ```
 
 启动线程执行任务。
 
 #### 参数
 
-| 参数         | 类型  | 默认值 | 描述                               |
-| ------------ | ----- | ------ | ---------------------------------- |
-| `timeout_ms` | `int` | `-1`   | 超时时间（毫秒）。`<0` 表示无超时，`0` 表示立即检查 |
+| 参数         | 类型    | 默认值 | 描述                                                         |
+| ------------ | ------- | ------ | ------------------------------------------------------------ |
+| `timeout_ms` | `float` | `-1`   | 超时时间（毫秒）。`<0` 表示无超时，`0` 表示以约 1ms 最小延迟立即触发 |
 
 #### 异常
 
 - `RuntimeError`：如果线程已在运行
 - `TypeError`：如果 `timeout_ms` 不是数字类型
+- `ValueError`：如果 `timeout_ms` 不是有限数值
 
 #### 说明
 
-超时后会自动调用 `cancel(force_stop=True)`。
+Qt 后端超时后会请求中断，必要时以 `QThread.terminate()` 作为最后手段（等待期间保持事件循环响应）。标准 Python 后端无法安全终止线程：超时请求会先被记录，待可调用返回后由 worker 发布 `TimeoutError`，期间 Future 不会被提前标记完成。
 
 #### 示例
 
@@ -147,7 +148,7 @@ thread.start(timeout_ms=1)
 ### result()
 
 ```python
-def result(self, timeout_ms: int = -1) -> Any
+def result(self, timeout_ms: float = -1) -> Any
 ```
 
 获取任务执行结果。阻塞直到任务完成，如果在主线程调用，会导致界面冻结。
@@ -156,7 +157,7 @@ def result(self, timeout_ms: int = -1) -> Any
 
 | 参数         | 类型  | 默认值 | 描述                                     |
 | ------------ | ----- | ------ | ---------------------------------------- |
-| `timeout_ms` | `int` | `-1`   | 等待超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查 |
+| `timeout_ms` | `float` | `-1`   | 等待超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查 |
 
 #### 返回值
 
@@ -192,7 +193,7 @@ except Exception as e:
 ### exception()
 
 ```python
-def exception(self, timeout_ms: int = -1) -> Optional[BaseException]
+def exception(self, timeout_ms: float = -1) -> Optional[BaseException]
 ```
 
 获取任务执行时抛出的异常。
@@ -201,7 +202,7 @@ def exception(self, timeout_ms: int = -1) -> Optional[BaseException]
 
 | 参数         | 类型  | 默认值 | 描述                                     |
 | ------------ | ----- | ------ | ---------------------------------------- |
-| `timeout_ms` | `int` | `-1`   | 等待超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查 |
+| `timeout_ms` | `float` | `-1`   | 等待超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查 |
 
 #### 返回值
 
@@ -254,6 +255,8 @@ def cancel(self, force_stop: bool = False) -> bool
 
 - 优雅取消需要线程内部检查 `QThread.isInterruptionRequested()`
 - 强制终止可能导致资源泄漏，请谨慎使用
+- 如果任务在线程退出前已经正常完成，`cancel(force_stop=True)` 返回 `False` 并保留成功结果，不会将成功任务标记为已取消
+- Qt 模式强制停止等待期间会继续处理事件循环；标准 Python 模式无法强杀线程，取消会在可调用返回后发布
 
 #### 示例
 
@@ -275,7 +278,7 @@ if success:
 ### wait()
 
 ```python
-def wait(self, timeout_ms: int = -1, force_stop: bool = False) -> bool
+def wait(self, timeout_ms: float = -1, force_stop: bool = False) -> bool
 ```
 
 等待任务完成。
@@ -284,7 +287,7 @@ def wait(self, timeout_ms: int = -1, force_stop: bool = False) -> bool
 
 | 参数         | 类型   | 默认值  | 描述                                            |
 | ------------ | ------ | ------- | ----------------------------------------------- |
-| `timeout_ms` | `int`  | `-1`    | 超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查 |
+| `timeout_ms` | `float` | `-1`    | 超时时间（毫秒）。`<0` 表示无限等待，`0` 表示立即检查 |
 | `force_stop` | `bool` | `False` | 如果为 `True`，超时后强制终止线程；否则优雅退出 |
 
 #### 返回值
@@ -406,8 +409,9 @@ def add_done_callback(self, callback: Callable) -> None
 - 无参数：`callback()`
 - 单参数：`callback(result)`
 - 多参数：`callback(a, b, c)` - 当返回值是元组时自动解包
+- 纯 `*args` 回调等价于单参数回调，会接收到结果对象
 
-可以多次调用此方法添加多个回调，它们会按添加顺序依次执行。
+可以多次调用此方法添加多个回调，它们会按添加顺序依次执行。任务完成后再添加的回调会立即调度执行；失败或取消的任务上添加的 done 回调不会执行，也不会长期驻留。回调抛出的异常（包括 `SystemExit` 等 `BaseException`）会被隔离，不会中断其他回调或污染 Future 状态。
 
 #### 示例
 
@@ -454,7 +458,7 @@ def add_failure_callback(self, callback: Callable) -> None
 - 无参数：`callback()`
 - 单参数：`callback(exception)`
 
-失败回调只支持 0 或 1 个参数，因为异常对象只有一个。
+失败回调通常支持 0 或 1 个参数。任务失败后再添加的失败回调会立即调度执行；回调异常会被隔离记录。
 
 #### 示例
 
