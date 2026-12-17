@@ -127,6 +127,7 @@ pip install PySide6 # 如果还没有安装 PySide6 的话(可选)
 
 - `concurrent.futures.ThreadPoolExecutor` 风格的 API，并提供 Qt 集成扩展
 - 线程池管理和任务调度
+- 可选的排队任务上限，避免批量提交耗尽内存
 - 支持线程初始化器和命名
 - 支持 `as_completed` 方法按完成顺序处理任务
 - 任务取消和强制停止支持

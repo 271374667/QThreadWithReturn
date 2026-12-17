@@ -33,6 +33,7 @@ def __init__(
     thread_name_prefix: str = "",
     initializer: Optional[Callable] = None,
     initargs: Tuple = (),
+    max_pending_tasks: Optional[int] = None,
 )
 ```
 
@@ -46,10 +47,13 @@ def __init__(
 | `thread_name_prefix` | `str`                | `""`   | 线程名称前缀，用于调试和日志记录。最终格式为 `"{前缀}-Worker-{序号}"` |
 | `initializer`        | `Optional[Callable]` | `None` | 每个工作线程启动时调用的初始化函数，在任务执行前调用                  |
 | `initargs`           | `Tuple`              | `()`   | 传递给 `initializer` 的参数元组                                       |
+| `max_pending_tasks`  | `Optional[int]`      | `None` | 尚未启动任务的最大排队数；`None` 表示不设上限                         |
 
 ### 异常
 
 - `ValueError`：当 `max_workers <= 0` 时
+- `ValueError`：当 `max_pending_tasks < 0` 时
+- `TypeError`：当 `max_workers` 或 `max_pending_tasks` 类型不正确时
 
 ### 示例
 
@@ -157,6 +161,7 @@ def shutdown(
 #### 注意事项
 
 - `shutdown` 后不能再提交新任务
+- 设置 `max_pending_tasks` 后，排队数达到上限时 `submit()` 会抛出 `RuntimeError`
 - `force_stop=True` 不会在线程真实退出前标记任务完成
 - `wait=True` 会发出警告，因为可能导致 UI 无响应
 - 池级别完成回调会在所有任务完成后自动触发
@@ -169,7 +174,7 @@ pool = QThreadPoolExecutor(max_workers=2)
 # 提交一些任务
 futures = [pool.submit(time.sleep, 1) for _ in range(5)]
 
-# 立即强制停止所有任务
+# 尝试停止所有任务（强停是最后手段）
 pool.shutdown(force_stop=True)
 
 # 取消待处理任务，等待活跃任务

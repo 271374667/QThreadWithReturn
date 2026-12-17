@@ -28,6 +28,7 @@ class QThreadPoolExecutor:
         - 返回的 Future 对象支持灵活的回调机制
         - 支持池级别完成回调和任务级别失败回调
         - 支持线程命名和初始化
+        - 可选的排队任务上限，防止无界提交耗尽内存
 
     使用示例:
         >>> # 基本用法（不使用 with 语句）
@@ -58,17 +59,20 @@ class QThreadPoolExecutor:
             thread_name_prefix: str = "",
             initializer: Optional[Callable] = None,
             initargs: Tuple = (),
+            max_pending_tasks: Optional[int] = None,
     ):
         """初始化线程池执行器。
 
         Args:
-            max_workers: 最大工作线程数。如果为 None，默认为 CPU 核心数 * 5。
+            max_workers: 最大工作线程数。如果为 None，默认为 min(CPU 核心数 * 2, 32)。
             thread_name_prefix: 线程名称前缀，用于调试和日志记录。
             initializer: 每个工作线程启动时调用的初始化函数。
             initargs: 传递给 initializer 的参数元组。
+            max_pending_tasks: 尚未启动任务的最大排队数。`None` 表示不设上限。
 
         Raises:
             ValueError: 当 max_workers <= 0 时。
+            TypeError: 当 max_workers 或 max_pending_tasks 不是整数时。
 
         Example:
             >>> def init_worker(name):
@@ -88,9 +92,15 @@ class QThreadPoolExecutor:
             if max_workers <= 0:
                 raise ValueError("max_workers must be greater than 0")
             self._max_workers = max_workers
+        if max_pending_tasks is not None:
+            if isinstance(max_pending_tasks, bool) or not isinstance(max_pending_tasks, int):
+                raise TypeError("max_pending_tasks must be an integer or None")
+            if max_pending_tasks < 0:
+                raise ValueError("max_pending_tasks must be greater than or equal to 0")
         self._thread_name_prefix = thread_name_prefix
         self._initializer = initializer
         self._initargs = initargs
+        self._max_pending_tasks = max_pending_tasks
         self._shutdown = False
         # All scheduling state is protected by one re-entrant lock. Keeping the
         # legacy attribute names as aliases avoids two-lock ordering races and
@@ -157,6 +167,14 @@ class QThreadPoolExecutor:
         with self._shutdown_lock:
             if self._shutdown:
                 raise RuntimeError("cannot schedule new futures after shutdown")
+            if (
+                    self._max_pending_tasks is not None
+                    and len(self._pending_tasks) >= self._max_pending_tasks
+            ):
+                raise RuntimeError(
+                    "task queue is full; increase max_pending_tasks or wait "
+                    "for queued work to start"
+                )
             self._thread_counter += 1
             thread_name = None
             if self._thread_name_prefix:
@@ -302,7 +320,7 @@ class QThreadPoolExecutor:
 
         for future in active_to_stop:
             with contextlib.suppress(Exception):
-                future.cancel(force_stop=True)
+                future.cancel(force_stop=True, _warn_on_terminate=False)
 
         # A normal shutdown must continue draining already submitted work.
         if not self._stop_scheduling:

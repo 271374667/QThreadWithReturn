@@ -219,6 +219,35 @@ def test_pool_rejects_invalid_max_workers(value, error):
         QThreadPoolExecutor(max_workers=value)
 
 
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [(-1, ValueError), (2.5, TypeError), (True, TypeError)],
+)
+def test_pool_rejects_invalid_max_pending_tasks(value, error):
+    with pytest.raises(error):
+        QThreadPoolExecutor(max_workers=1, max_pending_tasks=value)
+
+
+def test_pool_enforces_max_pending_tasks_without_dropping_work():
+    release = threading.Event()
+
+    def blocked_task():
+        release.wait(2)
+        return "active"
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+        active = pool.submit(blocked_task)
+        pending = pool.submit(lambda: "pending")
+        with pytest.raises(RuntimeError, match="queue is full"):
+            pool.submit(lambda: "rejected")
+
+        release.set()
+        assert active.result(1000) == "active"
+        assert pending.result(1000) == "pending"
+        pool.shutdown(wait=True)
+
+
 def test_pool_exception_callback_alias_targets_failures():
     failures = []
 

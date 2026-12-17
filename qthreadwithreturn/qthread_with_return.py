@@ -34,6 +34,7 @@
 
 import contextlib
 import inspect
+import math
 import sys
 import threading
 import time
@@ -43,6 +44,18 @@ from typing import Callable, Any, Optional
 
 from PySide6.QtCore import QThread, QObject, Signal, QTimer, QMutex, QWaitCondition, Qt
 from PySide6.QtWidgets import QApplication
+
+
+def _validate_timeout_ms(timeout_ms: float, name: str = "timeout_ms") -> float:
+    """Validate and normalize the library's millisecond timeout values."""
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite number, got {type(timeout_ms).__name__}"
+        )
+    normalized = float(timeout_ms)
+    if not math.isfinite(normalized):
+        raise ValueError(f"{name} must be finite")
+    return normalized
 
 
 class QThreadWithReturn(QObject):
@@ -97,14 +110,9 @@ class QThreadWithReturn(QObject):
             thread_name: Optional[str] = None,
             **kwargs,
     ):
-        # PYTEST-XDIST FIX: 防止并行测试环境中的 PySide6 导入钩子递归
-        self._qobject_initialized = False
-        try:
-            super().__init__()
-            self._qobject_initialized = True
-        except RecursionError:
-            # 在递归错误情况下，跳过 QObject 初始化
-            pass
+        # A QObject must never continue in a half-initialized state. If Qt
+        # initialization fails, propagate the error to the caller immediately.
+        super().__init__()
         self._func: Callable = func
         self._args: tuple = args
         self._kwargs: dict = kwargs
@@ -138,6 +146,7 @@ class QThreadWithReturn(QObject):
 
         # 超时管理
         self._timeout_timer: Optional[QTimer] = None
+        self._python_timeout_timer: Optional[threading.Timer] = None
         self._timeout_ms: int = -1
 
         # 线程同步
@@ -270,7 +279,12 @@ class QThreadWithReturn(QObject):
 
     add_exception_callback = add_failure_callback  # 别名
 
-    def cancel(self, force_stop: bool = False) -> bool:
+    def cancel(
+            self,
+            force_stop: bool = False,
+            *,
+            _warn_on_terminate: bool = True,
+    ) -> bool:
         """取消线程执行。
 
         Args:
@@ -324,6 +338,13 @@ class QThreadWithReturn(QObject):
                         return True
 
                 with contextlib.suppress(AttributeError, RuntimeError):
+                    if _warn_on_terminate:
+                        warnings.warn(
+                            "QThread.terminate() is a last-resort operation and may "
+                            "leave application resources inconsistent",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                     self._thread.terminate()
                     terminated = self._thread.wait(2000)
                     if not terminated:
@@ -357,8 +378,7 @@ class QThreadWithReturn(QObject):
             >>> thread.start(5000)    # 5秒超时
         """
         # 验证 timeout_ms 参数类型
-        if not isinstance(timeout_ms, (int, float)):
-            raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
+        timeout_ms = _validate_timeout_ms(timeout_ms)
 
         # Reserve this one-shot future atomically with cancel().  Without this
         # lock, an immediate cancel could be overwritten by the state reset
@@ -389,14 +409,18 @@ class QThreadWithReturn(QObject):
 
         # Create the worker first. A QThread is only created for the Qt backend;
         # the standard backend tracks its real threading.Thread separately.
-        self._worker = self._Worker(
-            self._func,
-            self._args,
-            self._kwargs,
-            self._initializer,
-            self._initargs,
-            self._thread_name,
-        )
+        try:
+            self._worker = self._Worker(
+                self._func,
+                self._args,
+                self._kwargs,
+                self._initializer,
+                self._initargs,
+                self._thread_name,
+            )
+        except BaseException as exc:
+            self._fail_start(exc)
+            raise
 
         # 设置直接回调方法（用于无Qt应用时）
         self._worker._parent_result_callback = self._on_finished
@@ -409,74 +433,85 @@ class QThreadWithReturn(QObject):
             if self._cancel_requested:
                 self._worker._should_stop = True
 
-        # PYTEST-XDIST FIX: 如果 worker 的 QObject 没有正确初始化（RecursionError 被捕获），
-        # 则强制使用标准线程路径，因为 moveToThread 和信号连接需要有效的 QObject
         use_qt_mode = (
             app is not None
             and threading.current_thread() == threading.main_thread()
-            and getattr(self._worker, '_qobject_initialized', True)
         )
         self._use_qt_mode = use_qt_mode
         self._worker._use_qt_signals = use_qt_mode
 
-        if use_qt_mode:
-            self._thread = QThread()
-            if self._thread_name:
-                self._thread.setObjectName(self._thread_name)
-            # 将worker移动到线程中（只在Qt模式下）
-            self._worker.moveToThread(self._thread)
-            # 有Qt应用，使用正常的信号连接
+        try:
+            if use_qt_mode:
+                self._thread = QThread()
+                if self._thread_name:
+                    self._thread.setObjectName(self._thread_name)
+                # 将worker移动到线程中（只在Qt模式下）
+                self._worker.moveToThread(self._thread)
+                # 有Qt应用，使用正常的信号连接
 
-            self._thread.started.connect(self._worker._run, Qt.QueuedConnection)
-            self._worker._finished_signal.connect(
-                self._on_finished, Qt.QueuedConnection
-            )
-            self._worker._error_signal.connect(self._on_error, Qt.QueuedConnection)
-            self._worker._stopped_signal.connect(self._on_stopped, Qt.QueuedConnection)
-            self._thread.finished.connect(self._on_thread_finished, Qt.QueuedConnection)
-            self._signals_connected = True  # 标记信号已连接
+                self._thread.started.connect(self._worker._run, Qt.QueuedConnection)
+                self._worker._finished_signal.connect(
+                    self._on_finished, Qt.QueuedConnection
+                )
+                self._worker._error_signal.connect(self._on_error, Qt.QueuedConnection)
+                self._worker._stopped_signal.connect(self._on_stopped, Qt.QueuedConnection)
+                self._thread.finished.connect(self._on_thread_finished, Qt.QueuedConnection)
+                self._signals_connected = True  # 标记信号已连接
 
-            # 设置超时定时器
-            if timeout_ms >= 0:
-                self._timeout_timer = QTimer()
-                self._timeout_timer.timeout.connect(self._on_timeout)
-                self._timeout_timer.setSingleShot(True)
-                # 对于0超时，使用最小的正数值（1ms）
-                actual_timeout = max(1, timeout_ms)
-                self._timeout_timer.start(actual_timeout)
+                # 设置超时定时器
+                if timeout_ms >= 0:
+                    self._timeout_timer = QTimer()
+                    self._timeout_timer.timeout.connect(self._on_timeout)
+                    self._timeout_timer.setSingleShot(True)
+                    # 对于0超时，使用最小的正数值（1ms）
+                    actual_timeout = max(1, timeout_ms)
+                    self._timeout_timer.start(actual_timeout)
 
-            # 启动线程
-            self._thread.start()
-        else:
-            # 没有Qt应用，使用标准线程
-            def run_worker():
-                try:
-                    self._worker._run()
-                finally:
-                    self._thread_really_finished = True
-                    # 在标准线程模式下也要调用清理
-                    self._on_thread_finished()
+                # 启动线程
+                self._thread.start()
+            else:
+                # 没有Qt应用，使用标准线程
+                def run_worker():
+                    try:
+                        self._worker._run()
+                    finally:
+                        self._thread_really_finished = True
+                        # 在标准线程模式下也要调用清理
+                        self._on_thread_finished()
 
-            # 设置超时处理
-            if timeout_ms >= 0:
+                # 使用可取消的 Timer，避免每个任务永久保留一个睡眠线程。
+                if timeout_ms >= 0:
+                    self._python_timeout_timer = threading.Timer(
+                        max(0.001, timeout_ms / 1000.0), self._on_timeout
+                    )
+                    self._python_timeout_timer.daemon = True
+                    self._python_timeout_timer.start()
 
-                def timeout_handler():
-                    actual_timeout = max(0.001, timeout_ms / 1000.0)
-                    time.sleep(actual_timeout)
-                    if not self._is_finished:
-                        # 使用与Qt模式相同的超时处理逻辑
-                        self._on_timeout()
+                # 启动工作线程
+                self._python_thread = threading.Thread(
+                    target=run_worker,
+                    daemon=False,
+                    name=self._thread_name,
+                )
+                self._python_thread.start()
+        except BaseException as exc:
+            self._fail_start(exc)
+            raise
 
-                timeout_thread = threading.Thread(target=timeout_handler, daemon=True)
-                timeout_thread.start()
+    def _fail_start(self, exception: BaseException) -> None:
+        """Publish an infrastructure failure from ``start()`` exactly once."""
+        thread = self._thread
+        if thread is not None:
+            with contextlib.suppress(Exception):
+                if thread.isRunning():
+                    thread.requestInterruption()
+                    thread.quit()
+                    thread.wait(1000)
 
-            # 启动工作线程
-            self._python_thread = threading.Thread(
-                target=run_worker,
-                daemon=False,
-                name=self._thread_name,
-            )
-            self._python_thread.start()
+        self._thread_really_finished = True
+        if not self._is_finished:
+            self._on_error_impl(exception)
+        self._perform_delayed_cleanup()
 
     def result(self, timeout_ms: int = -1) -> Any:
         """获取任务执行结果。
@@ -506,8 +541,7 @@ class QThreadWithReturn(QObject):
             ...     print(f"Task failed: {e}")
         """
         # 验证 timeout_ms 参数类型
-        if not isinstance(timeout_ms, (int, float)):
-            raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
+        timeout_ms = _validate_timeout_ms(timeout_ms)
 
         # 转换为整数毫秒
 
@@ -593,8 +627,7 @@ class QThreadWithReturn(QObject):
             ...     print(f"Task failed with: {exc}")
         """
         # 验证 timeout_ms 参数类型
-        if not isinstance(timeout_ms, (int, float)):
-            raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
+        timeout_ms = _validate_timeout_ms(timeout_ms)
 
         # 转换为整数毫秒
         # Check if task has exception first (timeout errors should propagate)
@@ -668,8 +701,7 @@ class QThreadWithReturn(QObject):
             ...     print("Task was force stopped")
         """
         # 验证 timeout_ms 参数类型
-        if not isinstance(timeout_ms, (int, float)):
-            raise TypeError(f"timeout_ms must be a number, got {type(timeout_ms).__name__}")
+        timeout_ms = _validate_timeout_ms(timeout_ms)
 
         if not self._started:
             return True
@@ -826,9 +858,8 @@ class QThreadWithReturn(QObject):
             internal_callbacks = list(self._internal_done_callbacks)
             self._internal_done_callbacks.clear()
 
-        if getattr(self, '_qobject_initialized', True):
-            with contextlib.suppress(Exception):
-                self.finished_signal.emit()
+        with contextlib.suppress(Exception):
+            self.finished_signal.emit()
 
         for callback in internal_callbacks:
             try:
@@ -858,11 +889,8 @@ class QThreadWithReturn(QObject):
         """Internal implementation of _on_finished"""
         self._store_result_state(result)
 
-        # PYTEST-XDIST FIX: 只在 QObject 正确初始化时才发射信号
-        if getattr(self, '_qobject_initialized', True):
-            with contextlib.suppress(Exception):
-                # 发射有结果信号
-                self.result_ready_signal.emit(result)
+        with contextlib.suppress(Exception):
+            self.result_ready_signal.emit(result)
 
         self._cleanup_timeout_timer()
 
@@ -1091,7 +1119,10 @@ class QThreadWithReturn(QObject):
 
         # Fix #6: Replace deleteLater() with mode-aware cleanup
 
-        has_qt_app = QApplication.instance() is not None
+        # A QApplication may exist while this Future intentionally uses the
+        # standard backend (for example, start() called from a worker thread).
+        # Only Qt-owned objects may be deferred with deleteLater().
+        has_qt_app = QApplication.instance() is not None and self._use_qt_mode
 
         # 清理对象引用
         if self._worker:
@@ -1158,11 +1189,24 @@ class QThreadWithReturn(QObject):
                 self._thread.requestInterruption()
                 stopped = self._thread.wait(100)
                 if not stopped:
+                    warnings.warn(
+                        "QThread.terminate() is a last-resort operation and may "
+                        "leave application resources inconsistent",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                     self._thread.terminate()
                     stopped = self._thread.wait(1000)
                 if stopped:
                     self._on_stopped()
                     self._on_thread_finished()
+        elif not self._is_finished:
+            # The timer can race with QThread.finished.  In that window there
+            # is no running thread left to emit the stopped signal, so publish
+            # the timeout directly instead of leaving the Future pending.
+            thread = self._thread
+            if thread is None or self._thread_really_finished or not thread.isRunning():
+                self._on_stopped()
         # A Python thread cannot be killed safely. Its worker observes
         # _should_stop after the callable returns and publishes TimeoutError
         # then, avoiding a false terminal state while code is still executing.
@@ -1201,6 +1245,12 @@ class QThreadWithReturn(QObject):
 
     def _cleanup_timeout_timer(self) -> None:
         """清理超时定时器"""
+        python_timer = self._python_timeout_timer
+        self._python_timeout_timer = None
+        if python_timer is not None:
+            with contextlib.suppress(Exception):
+                python_timer.cancel()
+
         if self._timeout_timer:
             # 确保定时器完全停止
             if self._timeout_timer.isActive():
@@ -1245,8 +1295,6 @@ class QThreadWithReturn(QObject):
                         mutex_locked = self._mutex.tryLock(100)  # 100ms timeout
 
                         if mutex_locked:
-                            if not self._is_finished:
-                                self._is_finished = True
                             if (
                                     hasattr(self, "_wait_condition")
                                     and self._wait_condition is not None
@@ -1371,17 +1419,7 @@ class QThreadWithReturn(QObject):
                 initargs: tuple = (),
                 thread_name: Optional[str] = None,
         ):
-            # PYTEST-XDIST FIX: 防止并行测试环境中的 PySide6 导入钩子递归
-            # 在某些并行测试环境（如 pytest-xdist）中，QObject.__init__() 可能触发递归
-            # 我们捕获这个错误并使用备用初始化路径
-            self._qobject_initialized = False
-            try:
-                super().__init__()
-                self._qobject_initialized = True
-            except RecursionError:
-                # 在递归错误情况下，跳过 QObject 初始化
-                # Signal 仍然可用，因为它们是类级别的
-                pass
+            super().__init__()
 
             self._func = func
             self._args = args
