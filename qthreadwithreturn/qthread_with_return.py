@@ -1200,8 +1200,8 @@ class QThreadWithReturn(QObject):
                 if stopped:
                     self._on_stopped()
                     self._on_thread_finished()
-        elif not self._is_finished:
-            # The timer can race with QThread.finished.  In that window there
+        elif self._use_qt_mode and not self._is_finished:
+            # The Qt timer can race with QThread.finished.  In that window there
             # is no running thread left to emit the stopped signal, so publish
             # the timeout directly instead of leaving the Future pending.
             thread = self._thread
@@ -1210,6 +1210,8 @@ class QThreadWithReturn(QObject):
         # A Python thread cannot be killed safely. Its worker observes
         # _should_stop after the callable returns and publishes TimeoutError
         # then, avoiding a false terminal state while code is still executing.
+        # For the standard backend the timeout request is therefore only
+        # recorded here; _on_stopped() runs from the worker's stopped path.
 
     def _call_callback_with_result(
             self, callback: Callable, result: Any, param_count: int, callback_name: str
