@@ -278,6 +278,22 @@ def test_late_done_callback_from_background_runs_on_main_thread(qapp_session):
     assert called == [("ok", main_ident)]
 
 
+def test_pool_releases_self_reference_after_done_callbacks(qapp_session):
+    called = []
+    pool = QThreadPoolExecutor(max_workers=1)
+    pool.add_done_callback(lambda: called.append(True))
+    future = pool.submit(lambda: 1)
+    assert future.result(timeout_ms=1000) == 1
+
+    deadline = time.monotonic() + 1.0
+    while (not called or pool._self_reference is not None) and time.monotonic() < deadline:
+        qapp_session.processEvents()
+        time.sleep(0.005)
+
+    assert called == [True]
+    assert pool._self_reference is None
+
+
 def test_cleanup_uses_delete_later_only_for_qt_backend():
     class FakeQtObject:
         def __init__(self):

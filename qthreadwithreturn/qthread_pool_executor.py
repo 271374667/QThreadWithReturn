@@ -106,6 +106,7 @@ class QThreadPoolExecutor:
         # legacy attribute names as aliases avoids two-lock ordering races and
         # preserves compatibility for diagnostics/tests.
         self._pool_lock = threading.RLock()
+        self._pool_condition = threading.Condition(self._pool_lock)
         self._shutdown_lock = self._pool_lock
         self._counter_lock = self._pool_lock
         self._active_futures: Set[QThreadWithReturn] = set()
@@ -199,6 +200,7 @@ class QThreadPoolExecutor:
     def _try_start_tasks(self):
         with self._pool_lock:
             if self._stop_scheduling:
+                self._pool_condition.notify_all()
                 return
             if not self._self_reference and (self._active_futures or self._pending_tasks):
                 self._self_reference = self
@@ -219,6 +221,7 @@ class QThreadPoolExecutor:
                                 return
                             strong_self._active_futures.remove(fut)
                             strong_self._running_workers -= 1
+                            strong_self._pool_condition.notify_all()
 
                         try:
                             exc = fut.exception()
@@ -256,6 +259,7 @@ class QThreadPoolExecutor:
                     future._store_exception_state(exc)
                     future._notify_completion()
                     break
+            self._pool_condition.notify_all()
 
     def shutdown(
             self,
@@ -313,6 +317,7 @@ class QThreadPoolExecutor:
                 pending_to_cancel = list(self._pending_tasks)
                 self._pending_tasks.clear()
             active_to_stop = list(self._active_futures) if force_stop else []
+            self._pool_condition.notify_all()
 
         for future in pending_to_cancel:
             with contextlib.suppress(Exception):
@@ -330,14 +335,19 @@ class QThreadPoolExecutor:
             self._waiting_for_shutdown = True
             try:
                 while True:
-                    with self._pool_lock:
+                    app = QApplication.instance()
+                    on_qt_main = (
+                        app is not None
+                        and threading.current_thread() == threading.main_thread()
+                    )
+                    with self._pool_condition:
                         if not self._active_futures and not self._pending_tasks:
                             break
-
-                    app = QApplication.instance()
-                    if app is not None and threading.current_thread() == threading.main_thread():
+                        self._pool_condition.wait(
+                            timeout=0.005 if on_qt_main else 0.5
+                        )
+                    if on_qt_main:
                         app.processEvents()
-                    time.sleep(0.005)
             finally:
                 self._waiting_for_shutdown = False
 
@@ -469,11 +479,9 @@ class QThreadPoolExecutor:
         # Pool no longer needs to keep itself alive once all work is complete and callbacks fired
         # This allows Python GC to collect the pool if there are no external references
         # CRITICAL: In Qt mode, callbacks are scheduled via QTimer.singleShot(0, ...)
-        # We must delay the self-reference release until those callbacks actually execute
+        # Queue the release timer after them instead of using an arbitrary delay.
         if qt_dispatch:
-            # Qt mode: Delay self-reference release until after callbacks execute
-            # Use longer delay (100ms) to ensure all callbacks complete
-            QTimer.singleShot(100, self._release_self_reference)
+            QTimer.singleShot(0, self._release_self_reference)
         else:
             # Non-Qt mode: Callbacks already executed, release immediately
             self._self_reference = None
