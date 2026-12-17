@@ -82,6 +82,48 @@ def test_terminal_dispatch_is_idempotent():
         assert completions == [1]
 
 
+def test_internal_completion_runs_before_user_callbacks():
+    order = []
+    done_event = threading.Event()
+
+    def on_done(result):
+        order.append("done")
+        done_event.set()
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: 5)
+        future.result_ready_signal.connect(
+            lambda result: order.append("result_ready"), Qt.DirectConnection
+        )
+        future.finished_signal.connect(
+            lambda: order.append("finished"), Qt.DirectConnection
+        )
+        future.add_done_callback(on_done)
+        future._add_internal_done_callback(lambda: order.append("internal"))
+        future.start()
+
+        assert done_event.wait(1)
+
+    assert order == ["internal", "result_ready", "finished", "done"]
+
+
+def test_done_callback_can_shutdown_pool_without_deadlock():
+    done_event = threading.Event()
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1)
+
+        def on_done(result):
+            pool.shutdown(wait=True)
+            done_event.set()
+
+        future = pool.submit(lambda: 1)
+        future.add_done_callback(on_done)
+
+        assert done_event.wait(2)
+        assert future.result(0) == 1
+
+
 def test_timeout_terminal_not_overwritten_by_late_result():
     done = []
     failures = []

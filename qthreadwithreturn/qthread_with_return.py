@@ -849,23 +849,37 @@ class QThreadWithReturn(QObject):
         self._ensure_completion_event().set()
         return True
 
-    def _notify_completion(self) -> None:
-        """Publish terminal completion exactly once."""
+    def _claim_internal_completion_callbacks(self):
+        """Atomically claim internal completion observers for one-time dispatch."""
         with self._internal_callbacks_lock:
             if self._completion_notified:
-                return
+                return None
             self._completion_notified = True
             internal_callbacks = list(self._internal_done_callbacks)
             self._internal_done_callbacks.clear()
+        return internal_callbacks
 
-        with contextlib.suppress(Exception):
-            self.finished_signal.emit()
-
-        for callback in internal_callbacks:
+    def _run_internal_completion_callbacks(self, callbacks) -> None:
+        """Run internal observers before any user-visible notification."""
+        for callback in callbacks:
             try:
                 callback()
             except Exception as e:
                 print(f"Error in internal completion callback: {e}", file=sys.stderr)
+
+    def _notify_completion(self) -> None:
+        """Publish terminal completion exactly once.
+
+        Internal completion observers (thread-pool accounting and
+        ``as_completed`` queues) run before user signals so callbacks/slots that
+        wait on the pool cannot deadlock against this future's own completion.
+        """
+        internal_callbacks = self._claim_internal_completion_callbacks()
+        if internal_callbacks is None:
+            return
+        self._run_internal_completion_callbacks(internal_callbacks)
+        with contextlib.suppress(Exception):
+            self.finished_signal.emit()
 
     def _on_finished(self, result: Any) -> None:
         """处理线程完成信号"""
@@ -1076,16 +1090,29 @@ class QThreadWithReturn(QObject):
             return False
 
         outcome, value, callbacks = claimed
+
+        # Release internal observers (pool slots / as_completed queues) before
+        # emitting signals or running user callbacks. User callbacks are allowed
+        # to call shutdown(wait=True) or as_completed() without deadlocking.
+        internal_callbacks = self._claim_internal_completion_callbacks()
+        if internal_callbacks is not None:
+            self._run_internal_completion_callbacks(internal_callbacks)
+
         if outcome == "success":
             with contextlib.suppress(Exception):
                 self.result_ready_signal.emit(value)
+
+        if internal_callbacks is not None:
+            with contextlib.suppress(Exception):
+                self.finished_signal.emit()
+
+        if outcome == "success":
             for callback, callback_params in callbacks:
                 self._schedule_done_callback(callback, value, callback_params)
         elif outcome == "error":
             for callback, callback_params in callbacks:
                 self._schedule_failure_callback(callback, value, callback_params)
 
-        self._notify_completion()
         return True
 
     def _on_stopped(self) -> None:
