@@ -1304,20 +1304,55 @@ class QThreadWithReturn(QObject):
         if internal_callbacks is not None:
             self._run_internal_completion_callbacks(internal_callbacks)
 
-        if outcome == "success":
-            with contextlib.suppress(BaseException):
-                self.result_ready_signal.emit(value)
+        emit_finished = internal_callbacks is not None
+        app = QApplication.instance()
+        qt_mode = app is not None and self._use_qt_mode
+        on_main = threading.current_thread() == threading.main_thread()
 
-        if internal_callbacks is not None:
-            with contextlib.suppress(BaseException):
-                self.finished_signal.emit()
+        def emit_signals():
+            if outcome == "success":
+                with contextlib.suppress(BaseException):
+                    self.result_ready_signal.emit(value)
+            if emit_finished:
+                with contextlib.suppress(BaseException):
+                    self.finished_signal.emit()
 
-        if outcome == "success":
-            for callback, callback_params in callbacks:
-                self._schedule_done_callback(callback, value, callback_params)
-        elif outcome == "error":
-            for callback, callback_params in callbacks:
-                self._schedule_failure_callback(callback, value, callback_params)
+        def run_callbacks():
+            if outcome == "success":
+                for callback, callback_params in callbacks:
+                    self._execute_callback_safely(
+                        callback, value, callback_params, "done_callback"
+                    )
+            elif outcome == "error":
+                for callback, callback_params in callbacks:
+                    self._execute_failure_callback_safely(
+                        callback, value, callback_params
+                    )
+
+        if qt_mode:
+            if not on_main:
+                # Pool worker thread: emit signals and callbacks in one main
+                # thread dispatch instead of one queued event per callback.
+                def notify_on_main():
+                    emit_signals()
+                    run_callbacks()
+
+                if _dispatch_to_main_thread(notify_on_main):
+                    if self._thread_really_finished:
+                        self._schedule_cleanup()
+                    return True
+                emit_signals()
+                run_callbacks()
+            else:
+                emit_signals()
+                # Batch all callbacks for this terminal transition into a
+                # single main-thread timer event.
+                if callbacks:
+                    if not _dispatch_to_main_thread(run_callbacks):
+                        run_callbacks()
+        else:
+            emit_signals()
+            run_callbacks()
 
         # If the Qt thread already exited before its queued completion signal
         # was delivered, cleanup can now run safely after callbacks are queued.

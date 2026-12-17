@@ -470,6 +470,61 @@ def test_batched_qt_cleanup_releases_worker_resources(qapp_session):
         assert 1 <= len(drains) <= 2
 
 
+def test_qt_done_callbacks_use_single_batched_dispatch(qapp_session):
+    import qthreadwithreturn.qthread_with_return as qmod
+
+    original_dispatch = qmod._dispatch_to_main_thread
+    dispatches = []
+    results = []
+
+    def tracked_dispatch(fn):
+        dispatches.append(fn)
+        return original_dispatch(fn)
+
+    with patch.object(qmod, "_dispatch_to_main_thread", tracked_dispatch):
+        future = QThreadWithReturn(lambda: 7)
+        for _ in range(5):
+            future.add_done_callback(lambda result: results.append(result))
+        future.start()
+        assert future.result(timeout_ms=1000) == 7
+
+        deadline = time.monotonic() + 1.0
+        while len(results) < 5 and time.monotonic() < deadline:
+            qapp_session.processEvents()
+            time.sleep(0.005)
+
+    assert results == [7] * 5
+    assert len(dispatches) == 1
+
+
+def test_pool_qt_callbacks_run_on_main_thread_in_order(qapp_session):
+    main_ident = threading.get_ident()
+    order = []
+    events = [threading.Event() for _ in range(3)]
+
+    def make_callback(index):
+        def callback(result):
+            order.append((index, result, threading.get_ident()))
+            events[index].set()
+        return callback
+
+    pool = QThreadPoolExecutor(max_workers=2)
+    futures = []
+    for index in range(3):
+        future = pool.submit(lambda value=index: value * 2)
+        future.add_done_callback(make_callback(index))
+        futures.append(future)
+    pool.shutdown(wait=True)
+
+    deadline = time.monotonic() + 1.0
+    while not all(event.is_set() for event in events) and time.monotonic() < deadline:
+        qapp_session.processEvents()
+        time.sleep(0.005)
+
+    assert all(event.is_set() for event in events)
+    assert order == [(0, 0, main_ident), (1, 2, main_ident), (2, 4, main_ident)]
+
+
 def test_cleanup_uses_delete_later_only_for_qt_backend():
     class FakeQtObject:
         def __init__(self):
