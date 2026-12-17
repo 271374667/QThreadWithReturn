@@ -468,6 +468,28 @@ class QThreadPoolExecutor:
         if call_now:
             self._schedule_done_callback(callback)
 
+    def add_batch_done_callback(self, callback: Callable) -> None:
+        """添加批次完成回调，每个工作批次全部任务完成时触发一次。
+
+        与兼容保留的 ``add_done_callback()`` 不同，本方法语义更明确：
+
+        - 回调在每次工作批次（一组提交任务）全部完成后执行一次，并按注册顺序
+          与其他池级完成回调一起保留，供后续批次继续触发；
+        - 如果当前池已经空闲/已完成，添加回调时不会立即执行，而是等待下一个
+          新提交形成的批次完成时触发（需要“已完成立即执行”兼容语义请使用
+          ``add_done_callback()``）。
+
+        Args:
+            callback: 回调函数，签名为 callback()，无参数。
+
+        Raises:
+            TypeError: 当 callback 不可调用时。
+        """
+        if not callable(callback):
+            raise TypeError("batch_done_callback must be callable")
+        with self._callbacks_lock:
+            self._done_callbacks.append(callback)
+
     def add_failure_callback(self, callback: Callable) -> None:
         """添加任务级别失败回调，当任何任务失败时执行。
 

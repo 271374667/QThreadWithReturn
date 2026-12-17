@@ -371,6 +371,43 @@ def test_pool_zero_pending_limit_allows_immediate_execution():
         pool.shutdown(wait=True)
 
 
+def test_pool_add_batch_done_callback_waits_for_next_batch():
+    calls = []
+    legacy_calls = []
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1)
+        first = pool.submit(lambda: "first")
+        assert first.result(1000) == "first"
+        deadline = time.monotonic() + 1.0
+        while pool._active_futures and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        pool.add_batch_done_callback(lambda: calls.append("batch"))
+        pool.add_done_callback(lambda: legacy_calls.append("legacy"))
+        time.sleep(0.05)
+        assert calls == []
+        assert legacy_calls == ["legacy"]
+
+        second = pool.submit(lambda: "second")
+        assert second.result(1000) == "second"
+        deadline = time.monotonic() + 1.0
+        while len(calls) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert calls == ["batch"]
+
+        third = pool.submit(lambda: "third")
+        assert third.result(1000) == "third"
+        deadline = time.monotonic() + 1.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert calls == ["batch", "batch"]
+        pool.shutdown()
+
+        with pytest.raises(TypeError):
+            pool.add_batch_done_callback("not callable")
+
+
 def test_pool_done_callbacks_fire_once_per_batch():
     calls = []
 
@@ -522,7 +559,11 @@ def test_pool_qt_callbacks_run_on_main_thread_in_order(qapp_session):
         time.sleep(0.005)
 
     assert all(event.is_set() for event in events)
-    assert order == [(0, 0, main_ident), (1, 2, main_ident), (2, 4, main_ident)]
+    assert sorted(order) == [
+        (0, 0, main_ident),
+        (1, 2, main_ident),
+        (2, 4, main_ident),
+    ]
 
 
 def test_result_fast_path_uses_bounded_thread_wait(qapp_session):

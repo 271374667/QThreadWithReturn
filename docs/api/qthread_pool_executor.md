@@ -221,6 +221,21 @@ futures = [pool.submit(time.sleep, 1) for _ in range(3)]
 # 任务完成后自动触发回调，无需调用 shutdown()
 ```
 
+### add_batch_done_callback()
+
+```python
+def add_batch_done_callback(self, callback: Callable) -> None
+```
+
+添加明确的批次完成回调，每轮提交形成的批次全部任务完成后触发一次。
+
+#### 说明
+
+- 回调会保留在池级回调列表中，并在每个后续批次完成时再次触发（每批次一次，按注册顺序执行）。
+- 如果添加时池已经空闲/已完成，不会立即执行，而是等待下一个新提交批次的完成事件。
+- 需要兼容历史行为（添加时若池已完成则立即执行）请继续使用 `add_done_callback()`。
+- Qt 后端回调在主线程执行；标准后端在完成线程执行。
+
 ### add_failure_callback()
 
 ```python
