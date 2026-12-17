@@ -219,14 +219,14 @@ class QThreadPoolExecutor:
             thread_name = f"QThreadPoolExecutor-Worker-{worker_id}"
         worker = threading.Thread(
             target=self._worker_loop,
-            args=(worker_id, thread_name),
+            args=(thread_name,),
             name=thread_name,
             daemon=True,
         )
         self._worker_threads.append(worker)
         worker.start()
 
-    def _worker_loop(self, worker_id: int, thread_name: str) -> None:
+    def _worker_loop(self, thread_name: str) -> None:
         """Persistent worker loop: runs initializer once, then reuses thread."""
         if QApplication.instance() is not None:
             with contextlib.suppress(Exception):
@@ -252,6 +252,8 @@ class QThreadPoolExecutor:
                         return
                     self._pool_condition.wait()
 
+            if future is None:
+                continue
             try:
                 if initializer_error is not None:
                     future._publish_pool_initializer_error(initializer_error)
@@ -300,10 +302,8 @@ class QThreadPoolExecutor:
                 pass
 
             future._remove_internal_done_callback(safe_on_finished)
-            with contextlib.suppress(AttributeError):
-                del future._pool_connection
-            with contextlib.suppress(AttributeError):
-                del future._pool_managed
+            future._pool_connection = None
+            future._pool_managed = False
 
             # Release the slot before invoking user failure callbacks.
             strong_self._try_start_tasks()
@@ -413,7 +413,7 @@ class QThreadPoolExecutor:
                         self._pool_condition.wait(
                             timeout=0.005 if on_qt_main else 0.5
                         )
-                    if on_qt_main:
+                    if on_qt_main and app is not None:
                         app.processEvents()
                 # Reap idle workers with a bounded wait so normal shutdowns
                 # release threads promptly without blocking on detached tasks.
@@ -649,7 +649,7 @@ class QThreadPoolExecutor:
 
         return required_param_count
 
-    def _call_failure_callbacks(self, exception: Exception) -> None:
+    def _call_failure_callbacks(self, exception: BaseException) -> None:
         """执行所有任务失败回调。
 
         Args:
@@ -696,7 +696,7 @@ class QThreadPoolExecutor:
 
     @staticmethod
     def as_completed(
-            fs: Iterable["QThreadWithReturn"], timeout_ms: int = -1
+            fs: Iterable["QThreadWithReturn"], timeout_ms: float = -1
     ) -> Iterator["QThreadWithReturn"]:
         """返回一个迭代器，按完成顺序生成 Future 对象。
 

@@ -65,7 +65,7 @@ class _MainThreadDispatcher(QObject):
 
     def __init__(self):
         super().__init__()
-        self._dispatch_signal.connect(self._run, Qt.QueuedConnection)
+        self._dispatch_signal.connect(self._run, Qt.ConnectionType.QueuedConnection)
 
     def _run(self, fn: Callable[[], None]) -> None:
         try:
@@ -202,7 +202,7 @@ class QThreadWithReturn(QObject):
         # 线程相关
         self._thread: Optional[QThread] = None
         self._python_thread: Optional[threading.Thread] = None
-        self._worker: Optional["_Worker"] = None
+        self._worker: Optional[Any] = None
         self._started: bool = False
         self._use_qt_mode: bool = False
 
@@ -227,6 +227,8 @@ class QThreadWithReturn(QObject):
         # instead of this future creating its own QThread/threading.Thread.
         self._pool_execution: bool = False
         self._pool_running: bool = False
+        self._pool_connection: Optional[Callable[[], None]] = None
+        self._pool_managed: bool = False
 
         # 超时管理
         self._timeout_timer: Optional[QTimer] = None
@@ -367,7 +369,7 @@ class QThreadWithReturn(QObject):
                 )
                 if call_now:
                     call_exception = self._exception
-        if call_now:
+        if call_now and call_exception is not None:
             self._schedule_failure_callback(callback, call_exception, param_count)
 
     add_exception_callback = add_failure_callback  # 别名
@@ -515,7 +517,7 @@ class QThreadWithReturn(QObject):
         # Create the worker first. A QThread is only created for the Qt backend;
         # the standard backend tracks its real threading.Thread separately.
         try:
-            self._worker = self._Worker(
+            worker = self._Worker(
                 self._func,
                 self._args,
                 self._kwargs,
@@ -526,42 +528,52 @@ class QThreadWithReturn(QObject):
         except BaseException as exc:
             self._fail_start(exc)
             raise
+        self._worker = worker
 
         # 设置直接回调方法（用于无Qt应用时）
-        self._worker._parent_result_callback = self._on_finished
-        self._worker._parent_error_callback = self._on_error
-        self._worker._parent_stopped_callback = self._on_stopped
-        self._worker._parent_state_result_callback = self._store_result_state
-        self._worker._parent_state_error_callback = self._store_exception_state
-        self._worker._parent_state_stopped_callback = self._store_stopped_state
+        worker._parent_result_callback = self._on_finished
+        worker._parent_error_callback = self._on_error
+        worker._parent_stopped_callback = self._on_stopped
+        worker._parent_state_result_callback = self._store_result_state
+        worker._parent_state_error_callback = self._store_exception_state
+        worker._parent_state_stopped_callback = self._store_stopped_state
         with self._cancel_lock:
             if self._cancel_requested:
-                self._worker._should_stop = True
+                worker._should_stop = True
 
         use_qt_mode = (
             app is not None
             and threading.current_thread() == threading.main_thread()
         )
         self._use_qt_mode = use_qt_mode
-        self._worker._use_qt_signals = use_qt_mode
+        worker._use_qt_signals = use_qt_mode
 
         try:
             if use_qt_mode:
                 _ensure_main_dispatcher()
-                self._thread = QThread()
+                thread = QThread()
+                self._thread = thread
                 if self._thread_name:
-                    self._thread.setObjectName(self._thread_name)
+                    thread.setObjectName(self._thread_name)
                 # 将worker移动到线程中（只在Qt模式下）
-                self._worker.moveToThread(self._thread)
+                worker.moveToThread(thread)
                 # 有Qt应用，使用正常的信号连接
 
-                self._thread.started.connect(self._worker._run, Qt.QueuedConnection)
-                self._worker._finished_signal.connect(
-                    self._on_finished, Qt.QueuedConnection
+                thread.started.connect(
+                    worker._run, Qt.ConnectionType.QueuedConnection
                 )
-                self._worker._error_signal.connect(self._on_error, Qt.QueuedConnection)
-                self._worker._stopped_signal.connect(self._on_stopped, Qt.QueuedConnection)
-                self._thread.finished.connect(self._on_thread_finished, Qt.QueuedConnection)
+                worker._finished_signal.connect(
+                    self._on_finished, Qt.ConnectionType.QueuedConnection
+                )
+                worker._error_signal.connect(
+                    self._on_error, Qt.ConnectionType.QueuedConnection
+                )
+                worker._stopped_signal.connect(
+                    self._on_stopped, Qt.ConnectionType.QueuedConnection
+                )
+                thread.finished.connect(
+                    self._on_thread_finished, Qt.ConnectionType.QueuedConnection
+                )
                 self._signals_connected = True  # 标记信号已连接
 
                 # 设置超时定时器
@@ -574,12 +586,12 @@ class QThreadWithReturn(QObject):
                     self._timeout_timer.start(actual_timeout)
 
                 # 启动线程
-                self._thread.start()
+                thread.start()
             else:
                 # 没有Qt应用，使用标准线程
                 def run_worker():
                     try:
-                        self._worker._run()
+                        worker._run()
                     finally:
                         self._thread_really_finished = True
                         # 在标准线程模式下也要调用清理
@@ -942,7 +954,7 @@ class QThreadWithReturn(QObject):
                         slice_seconds = min(0.005, remaining)
                     if event.wait(slice_seconds):
                         break
-                    if on_main:
+                    if on_main and app is not None:
                         app.processEvents()
                 result = self._is_finished or self._thread_really_finished
         elif not self._use_qt_mode:
@@ -1311,7 +1323,7 @@ class QThreadWithReturn(QObject):
                     self._execute_callback_safely(
                         callback, value, callback_params, "done_callback"
                     )
-            elif outcome == "error":
+            elif outcome == "error" and isinstance(value, BaseException):
                 for callback, callback_params in callbacks:
                     self._execute_failure_callback_safely(
                         callback, value, callback_params
@@ -1443,7 +1455,7 @@ class QThreadWithReturn(QObject):
             # busy spinning in that case.
             if time.monotonic() - started < 0.001:
                 time.sleep(0.001)
-            if pump_events:
+            if pump_events and app is not None:
                 app.processEvents()
 
     def _on_timeout(self) -> None:
@@ -1676,49 +1688,54 @@ class QThreadWithReturn(QObject):
             self._initargs = initargs
             self._should_stop = False
             self._thread_name = thread_name
+            self._use_qt_signals: bool = False
+            self._parent_result_callback: Optional[Callable] = None
+            self._parent_error_callback: Optional[Callable] = None
+            self._parent_stopped_callback: Optional[Callable] = None
+            self._parent_state_result_callback: Optional[Callable] = None
+            self._parent_state_error_callback: Optional[Callable] = None
+            self._parent_state_stopped_callback: Optional[Callable] = None
+
+        def _emit_stopped(self, use_signals: bool) -> None:
+            if use_signals:
+                if self._parent_state_stopped_callback is not None:
+                    self._parent_state_stopped_callback()
+                self._stopped_signal.emit()
+            else:
+                self._direct_stopped_callback()
 
         def _run(self) -> None:
             """执行工作函数"""
-            use_signals = getattr(self, "_use_qt_signals", False)
+            use_signals = self._use_qt_signals
             try:
 
                 if self._thread_name:
                     QThread.currentThread().setObjectName(self._thread_name)
 
                 if self._should_stop:
-                    if use_signals:
-                        self._parent_state_stopped_callback()
-                        self._stopped_signal.emit()
-                    else:
-                        self._direct_stopped_callback()
+                    self._emit_stopped(use_signals)
                     return
 
                 if self._initializer:
                     self._initializer(*self._initargs)
                 result = self._func(*self._args, **self._kwargs)
                 if self._should_stop:
-                    if use_signals:
-                        self._parent_state_stopped_callback()
-                        self._stopped_signal.emit()
-                    else:
-                        self._direct_stopped_callback()
+                    self._emit_stopped(use_signals)
                 elif use_signals:
                     # Store terminal state in the worker thread before the UI
                     # notification is queued. This makes wait()/result()
                     # independent from main-thread event processing.
-                    self._parent_state_result_callback(result)
+                    if self._parent_state_result_callback is not None:
+                        self._parent_state_result_callback(result)
                     self._finished_signal.emit(result)
                 else:
                     self._direct_result_callback(result)
             except BaseException as e:
                 if self._should_stop:
-                    if use_signals:
-                        self._parent_state_stopped_callback()
-                        self._stopped_signal.emit()
-                    else:
-                        self._direct_stopped_callback()
+                    self._emit_stopped(use_signals)
                 elif use_signals:
-                    self._parent_state_error_callback(e)
+                    if self._parent_state_error_callback is not None:
+                        self._parent_state_error_callback(e)
                     self._error_signal.emit(e)
                 else:
                     self._direct_error_callback(e)
@@ -1731,16 +1748,16 @@ class QThreadWithReturn(QObject):
         def _direct_result_callback(self, result):
             """直接结果回调（无Qt应用时使用）"""
             # 这个方法由父类设置
-            if hasattr(self, "_parent_result_callback"):
+            if self._parent_result_callback is not None:
                 self._parent_result_callback(result)
 
         def _direct_error_callback(self, exception):
             """直接错误回调（无Qt应用时使用）"""
             # 这个方法由父类设置
-            if hasattr(self, "_parent_error_callback"):
+            if self._parent_error_callback is not None:
                 self._parent_error_callback(exception)
 
         def _direct_stopped_callback(self):
             """Direct cancellation callback used by the standard backend."""
-            if hasattr(self, "_parent_stopped_callback"):
+            if self._parent_stopped_callback is not None:
                 self._parent_stopped_callback()

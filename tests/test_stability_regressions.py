@@ -2,6 +2,7 @@
 
 import threading
 import time
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -58,7 +59,7 @@ def test_terminal_dispatch_is_idempotent():
     with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
         future = QThreadWithReturn(lambda: 7)
         future.result_ready_signal.connect(
-            lambda result: ready.append(result), Qt.DirectConnection
+            lambda result: ready.append(result), Qt.ConnectionType.DirectConnection
         )
         future.add_done_callback(on_done)
         future.add_failure_callback(lambda exc: failures.append(exc))
@@ -94,10 +95,10 @@ def test_internal_completion_runs_before_user_callbacks():
     with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
         future = QThreadWithReturn(lambda: 5)
         future.result_ready_signal.connect(
-            lambda result: order.append("result_ready"), Qt.DirectConnection
+            lambda result: order.append("result_ready"), Qt.ConnectionType.DirectConnection
         )
         future.finished_signal.connect(
-            lambda: order.append("finished"), Qt.DirectConnection
+            lambda: order.append("finished"), Qt.ConnectionType.DirectConnection
         )
         future.add_done_callback(on_done)
         future._add_internal_done_callback(lambda: order.append("internal"))
@@ -299,8 +300,10 @@ def test_late_done_callback_from_background_runs_on_main_thread(qapp_session):
     adder.join(1)
 
     deadline = time.monotonic() + 1.0
+    app = QApplication.instance()
+    assert app is not None
     while not called_event.is_set() and time.monotonic() < deadline:
-        QApplication.instance().processEvents()
+        app.processEvents()
         time.sleep(0.005)
 
     assert called_event.is_set()
@@ -405,7 +408,7 @@ def test_pool_add_batch_done_callback_waits_for_next_batch():
         pool.shutdown()
 
         with pytest.raises(TypeError):
-            pool.add_batch_done_callback("not callable")
+            pool.add_batch_done_callback(cast(Any, "not callable"))
 
 
 def test_pool_done_callbacks_fire_once_per_batch():
@@ -576,7 +579,7 @@ def test_result_fast_path_uses_bounded_thread_wait(qapp_session):
     future._result = 1
     future._use_qt_mode = True
     fake_thread = FakeThread()
-    future._thread = fake_thread
+    future._thread = cast(Any, fake_thread)
 
     waits = []
 
@@ -605,7 +608,7 @@ def test_cleanup_uses_delete_later_only_for_qt_backend():
         standard_worker = FakeQtObject()
         standard_thread = FakeQtObject()
         standard_future._worker = standard_worker
-        standard_future._thread = standard_thread
+        standard_future._thread = cast(Any, standard_thread)
         standard_future._perform_delayed_cleanup()
 
         assert standard_worker.deleted == 0
@@ -618,7 +621,7 @@ def test_cleanup_uses_delete_later_only_for_qt_backend():
         qt_worker = FakeQtObject()
         qt_thread = FakeQtObject()
         qt_future._worker = qt_worker
-        qt_future._thread = qt_thread
+        qt_future._thread = cast(Any, qt_thread)
         qt_future._perform_delayed_cleanup()
 
         assert qt_worker.deleted == 1
@@ -704,7 +707,7 @@ def test_timeout_terminal_not_overwritten_by_late_result():
         future = QThreadWithReturn(lambda: "ignored")
         future._started = True
         future.result_ready_signal.connect(
-            lambda result: ready.append(result), Qt.DirectConnection
+            lambda result: ready.append(result), Qt.ConnectionType.DirectConnection
         )
         future.add_done_callback(lambda result: done.append(result))
         future.add_failure_callback(
