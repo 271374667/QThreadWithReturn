@@ -442,6 +442,34 @@ def test_pool_releases_self_reference_after_done_callbacks(qapp_session):
     assert pool._self_reference is None
 
 
+def test_batched_qt_cleanup_releases_worker_resources(qapp_session):
+    import qthreadwithreturn.qthread_with_return as qmod
+
+    original_drain = qmod._drain_qt_cleanup_queue
+    drains = []
+
+    def tracked_drain():
+        drains.append(1)
+        original_drain()
+
+    with patch.object(qmod, "_drain_qt_cleanup_queue", tracked_drain):
+        futures = [QThreadWithReturn(lambda value=value: value) for value in range(10)]
+        for future in futures:
+            future.start()
+        for value, future in enumerate(futures):
+            assert future.result(timeout_ms=1000) == value
+
+        deadline = time.monotonic() + 1.0
+        while any(f._worker is not None for f in futures) and time.monotonic() < deadline:
+            qapp_session.processEvents()
+            time.sleep(0.005)
+
+        assert all(future._worker is None for future in futures)
+        assert all(future._thread is None for future in futures)
+        # Multiple futures share the same batched cleanup timer.
+        assert 1 <= len(drains) <= 2
+
+
 def test_cleanup_uses_delete_later_only_for_qt_backend():
     class FakeQtObject:
         def __init__(self):

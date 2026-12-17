@@ -80,6 +80,34 @@ class _MainThreadDispatcher(QObject):
 _MAIN_DISPATCHER: Optional[_MainThreadDispatcher] = None
 _MAIN_DISPATCHER_LOCK = threading.Lock()
 
+# Batched Qt cleanup queue: one timer drains cleanup requests for many futures.
+_QT_CLEANUP_QUEUE: list = []
+_QT_CLEANUP_LOCK = threading.Lock()
+_QT_CLEANUP_SCHEDULED: bool = False
+
+
+def _enqueue_qt_cleanup(target: "QThreadWithReturn") -> None:
+    global _QT_CLEANUP_SCHEDULED
+    with _QT_CLEANUP_LOCK:
+        _QT_CLEANUP_QUEUE.append(target)
+        if _QT_CLEANUP_SCHEDULED:
+            return
+        _QT_CLEANUP_SCHEDULED = True
+    QTimer.singleShot(0, _drain_qt_cleanup_queue)
+
+
+def _drain_qt_cleanup_queue() -> None:
+    global _QT_CLEANUP_SCHEDULED
+    with _QT_CLEANUP_LOCK:
+        targets = list(_QT_CLEANUP_QUEUE)
+        _QT_CLEANUP_QUEUE.clear()
+        _QT_CLEANUP_SCHEDULED = False
+    for target in targets:
+        try:
+            target._perform_delayed_cleanup()
+        except BaseException as exc:
+            print(f"Error in batched Qt cleanup: {exc}", file=sys.stderr)
+
 
 def _ensure_main_dispatcher() -> Optional[_MainThreadDispatcher]:
     """Create the main-thread dispatcher lazily on the main thread."""
@@ -1325,14 +1353,18 @@ class QThreadWithReturn(QObject):
             self._schedule_cleanup()
 
     def _schedule_cleanup(self) -> None:
-        """Schedule resource cleanup at most once."""
+        """Schedule resource cleanup at most once, batching Qt cleanups."""
         if self._cleanup_scheduled:
             return
         self._cleanup_scheduled = True
         app = QApplication.instance()
         if app is not None and self._use_qt_mode:
-            # Give queued completion/callback timers time to run first.
-            QTimer.singleShot(50, self._perform_delayed_cleanup)
+            if threading.current_thread() == threading.main_thread():
+                _enqueue_qt_cleanup(self)
+            elif not _dispatch_to_main_thread(
+                lambda target=self: _enqueue_qt_cleanup(target)
+            ):
+                self._perform_delayed_cleanup()
         else:
             self._perform_delayed_cleanup()
 
