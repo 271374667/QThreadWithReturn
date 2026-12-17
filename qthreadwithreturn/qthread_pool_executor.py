@@ -223,10 +223,9 @@ class QThreadPoolExecutor:
                             strong_self._running_workers -= 1
                             strong_self._pool_condition.notify_all()
 
+                        failure_exception = None
                         try:
-                            exc = fut.exception()
-                            if exc is not None:
-                                strong_self._call_failure_callbacks(exc)
+                            failure_exception = fut.exception()
                         except CancelledError:
                             pass
                         except BaseException:
@@ -240,7 +239,11 @@ class QThreadPoolExecutor:
                         with contextlib.suppress(AttributeError):
                             del fut._pool_managed
 
+                        # Release the slot and schedule queued work before
+                        # invoking user failure callbacks.
                         strong_self._try_start_tasks()
+                        if failure_exception is not None:
+                            strong_self._call_failure_callbacks(failure_exception)
                         if strong_self._is_pool_complete():
                             strong_self._execute_done_callbacks()
 

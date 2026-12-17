@@ -278,6 +278,38 @@ def test_late_done_callback_from_background_runs_on_main_thread(qapp_session):
     assert called == [("ok", main_ident)]
 
 
+def test_pool_failure_callback_does_not_block_next_task():
+    gate = threading.Event()
+    order = []
+    holder = {}
+
+    def failing_task():
+        gate.wait(2)
+        raise ValueError("boom")
+
+    def pending_task():
+        order.append("pending_ran")
+        return "ok"
+
+    def failure_callback(exc):
+        result = holder["future"].result(timeout_ms=1000)
+        order.append(("failure_callback", type(exc).__name__, result))
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1)
+        first = pool.submit(failing_task)
+        pool.add_failure_callback(failure_callback)
+        holder["future"] = pool.submit(pending_task)
+        gate.set()
+
+        assert holder["future"].result(2000) == "ok"
+        pool.shutdown(wait=True)
+
+    assert first.cancelled() is False
+    assert "pending_ran" in order
+    assert ("failure_callback", "ValueError", "ok") in order
+
+
 def test_pool_releases_self_reference_after_done_callbacks(qapp_session):
     called = []
     pool = QThreadPoolExecutor(max_workers=1)
