@@ -525,6 +525,31 @@ def test_pool_qt_callbacks_run_on_main_thread_in_order(qapp_session):
     assert order == [(0, 0, main_ident), (1, 2, main_ident), (2, 4, main_ident)]
 
 
+def test_result_fast_path_uses_bounded_thread_wait(qapp_session):
+    class FakeThread:
+        pass
+
+    future = QThreadWithReturn(lambda: 1)
+    future._started = True
+    future._is_finished = True
+    future._result = 1
+    future._use_qt_mode = True
+    fake_thread = FakeThread()
+    future._thread = fake_thread
+
+    waits = []
+
+    def fake_wait(thread, timeout_ms):
+        waits.append((thread, timeout_ms))
+        return False
+
+    with patch.object(future, "_wait_qt_thread_with_events", side_effect=fake_wait):
+        assert future.result(timeout_ms=0) == 1
+
+    assert waits == [(fake_thread, 100)]
+    future._thread = None
+
+
 def test_cleanup_uses_delete_later_only_for_qt_backend():
     class FakeQtObject:
         def __init__(self):

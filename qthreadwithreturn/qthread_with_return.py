@@ -708,8 +708,7 @@ class QThreadWithReturn(QObject):
                 thread = self._thread
                 if self._use_qt_mode and thread is not None:
                     with contextlib.suppress(RuntimeError, AttributeError):
-                        if thread.isRunning():
-                            thread.wait()
+                        self._wait_qt_thread_with_events(thread, 100)
                 self._cleanup_timeout_timer()
                 app.processEvents()
             if self._exception:
