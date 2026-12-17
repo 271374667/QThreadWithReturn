@@ -275,6 +275,24 @@ if success:
     print("任务已强制终止")
 ```
 
+### is_stopped()
+
+```python
+def is_stopped(self) -> bool
+```
+
+检查底层执行是否已经真正停止。
+
+与 `cancelled()` 的区别：`cancelled()` 可能在停止请求被接受或 `force_stop`
+提前发布取消终态时为 `True`，而 `is_stopped()` 仅在真实执行已退出后返回
+`True`：
+
+- 标准 Python 后端：后台线程退出后返回 `True`；
+- Qt 后端：QThread 退出或被强制终止后返回 `True`；
+- 线程池托管任务：worker 中的可调用返回后返回 `True`。
+
+未启动且未取消的 Future 返回 `False`；启动前直接被取消的 Future 视为已停止。
+
 ### wait()
 
 ```python

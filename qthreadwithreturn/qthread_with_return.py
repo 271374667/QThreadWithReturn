@@ -846,6 +846,39 @@ class QThreadWithReturn(QObject):
             and self._terminal_exception_on_stop is None
         )
 
+    def is_stopped(self) -> bool:
+        """检查底层执行是否已经真正停止。
+
+        与 ``cancelled()`` 不同，本方法反映已请求/已发布的取消是否已经落到
+        真实执行层：
+
+        - 标准 Python 后端仅在后台线程退出后返回 True；
+        - Qt 后端仅在 QThread 退出/被强制终止后返回 True；
+        - 线程池托管任务仅在 worker 中该可调用返回后返回 True（即使
+          ``force_stop`` 已提前把 Future 标记为取消）。
+
+        Returns:
+            bool: 任务底层执行已停止（或从未启动即已被取消）返回 True。
+        """
+        if not self._started:
+            return False
+        if self._pool_execution:
+            return self._thread_really_finished and not self._pool_running
+        if self._thread_really_finished:
+            return True
+        if self._use_qt_mode:
+            thread = self._thread
+            if thread is not None:
+                try:
+                    return not thread.isRunning()
+                except (RuntimeError, AttributeError):
+                    pass
+        else:
+            python_thread = self._python_thread
+            if python_thread is not None:
+                return not python_thread.is_alive()
+        return self._is_finished and not self.running()
+
     def wait(self, timeout_ms: float = -1, force_stop: bool = False) -> bool:
         """等待任务完成。
 

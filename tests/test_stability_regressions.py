@@ -627,6 +627,62 @@ def test_cleanup_uses_delete_later_only_for_qt_backend():
         assert qt_future._thread is None
 
 
+def test_is_stopped_distinguishes_request_and_real_stop():
+    release = threading.Event()
+    started = threading.Event()
+
+    def task():
+        started.set()
+        release.wait(2)
+        return "done"
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        fresh = QThreadWithReturn(task)
+        assert fresh.is_stopped() is False
+
+        future = QThreadWithReturn(task)
+        future.start()
+        assert started.wait(1)
+        assert future.cancel(force_stop=False) is True
+        assert future.cancelled() is True
+        assert future.is_stopped() is False
+
+        release.set()
+        assert future.wait(1000) is True
+        deadline = time.monotonic() + 1.0
+        while not future.is_stopped() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert future.is_stopped() is True
+
+
+def test_pool_is_stopped_waits_for_worker_callable_to_return():
+    release = threading.Event()
+    started = threading.Event()
+
+    def task():
+        started.set()
+        release.wait(2)
+        return "done"
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        pool = QThreadPoolExecutor(max_workers=1)
+        future = pool.submit(task)
+        assert started.wait(1)
+        assert future.cancel(force_stop=True) is True
+        assert future.cancelled() is True
+        assert future.done() is True
+        try:
+            assert future.is_stopped() is False
+            release.set()
+            deadline = time.monotonic() + 1.0
+            while not future.is_stopped() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert future.is_stopped() is True
+        finally:
+            release.set()
+            pool.shutdown(wait=True)
+
+
 def test_cancelled_false_when_cancel_requested_after_success():
     with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
         future = QThreadWithReturn(lambda: 1)
