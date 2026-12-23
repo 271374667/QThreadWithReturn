@@ -33,6 +33,7 @@ def __init__(
     thread_name_prefix: str = "",
     initializer: Optional[Callable] = None,
     initargs: Tuple = (),
+    max_pending_tasks: Optional[int] = None,
 )
 ```
 
@@ -46,10 +47,13 @@ def __init__(
 | `thread_name_prefix` | `str`                | `""`   | 线程名称前缀，用于调试和日志记录。最终格式为 `"{前缀}-Worker-{序号}"` |
 | `initializer`        | `Optional[Callable]` | `None` | 每个工作线程启动时调用的初始化函数，在任务执行前调用                  |
 | `initargs`           | `Tuple`              | `()`   | 传递给 `initializer` 的参数元组                                       |
+| `max_pending_tasks`  | `Optional[int]`      | `None` | 尚未启动任务的最大排队数；`None` 表示不设上限；`0` 仅允许有空闲 worker 时立即执行 |
 
 ### 异常
 
 - `ValueError`：当 `max_workers <= 0` 时
+- `ValueError`：当 `max_pending_tasks < 0` 时
+- `TypeError`：当 `max_workers` 或 `max_pending_tasks` 类型不正确时
 
 ### 示例
 
@@ -157,6 +161,7 @@ def shutdown(
 #### 注意事项
 
 - `shutdown` 后不能再提交新任务
+- 设置 `max_pending_tasks` 后，排队数达到上限时 `submit()` 会抛出 `RuntimeError`
 - `force_stop=True` 不会在线程真实退出前标记任务完成
 - `wait=True` 会发出警告，因为可能导致 UI 无响应
 - 池级别完成回调会在所有任务完成后自动触发
@@ -169,7 +174,7 @@ pool = QThreadPoolExecutor(max_workers=2)
 # 提交一些任务
 futures = [pool.submit(time.sleep, 1) for _ in range(5)]
 
-# 立即强制停止所有任务
+# 尝试停止所有任务（强停是最后手段）
 pool.shutdown(force_stop=True)
 
 # 取消待处理任务，等待活跃任务
@@ -199,7 +204,7 @@ Qt 后端回调会在主线程中执行；标准后端回调在完成线程中�
 - 所有活跃任务已完成
 - 所有待处理任务已处理
 
-可以注册多个回调，它们将按注册顺序执行。
+可以注册多个回调，它们将按注册顺序执行。回调列表会保留：新提交的任务开启新批次，该批次完成时已注册的池级回调会再次执行。
 
 #### 示例
 
@@ -215,6 +220,21 @@ futures = [pool.submit(time.sleep, 1) for _ in range(3)]
 
 # 任务完成后自动触发回调，无需调用 shutdown()
 ```
+
+### add_batch_done_callback()
+
+```python
+def add_batch_done_callback(self, callback: Callable) -> None
+```
+
+添加明确的批次完成回调，每轮提交形成的批次全部任务完成后触发一次。
+
+#### 说明
+
+- 回调会保留在池级回调列表中，并在每个后续批次完成时再次触发（每批次一次，按注册顺序执行）。
+- 如果添加时池已经空闲/已完成，不会立即执行，而是等待下一个新提交批次的完成事件。
+- 需要兼容历史行为（添加时若池已完成则立即执行）请继续使用 `add_done_callback()`。
+- Qt 后端回调在主线程执行；标准后端在完成线程执行。
 
 ### add_failure_callback()
 
@@ -257,7 +277,7 @@ future = pool.submit(lambda: 1/0)  # 触发两个回调
 @staticmethod
 def as_completed(
     fs: Iterable["QThreadWithReturn"],
-    timeout_ms: int = -1
+    timeout_ms: float = -1
 ) -> Iterator["QThreadWithReturn"]:
 ```
 
@@ -268,7 +288,7 @@ def as_completed(
 | 参数         | 类型                            | 默认值 | 描述                               |
 | ------------ | ------------------------------- | ------ | ---------------------------------- |
 | `fs`         | `Iterable["QThreadWithReturn"]` | 必需   | QThreadWithReturn 对象的可迭代集合 |
-| `timeout_ms` | `int`                           | `-1`   | 等待的最大毫秒数。`<0` 表示无超时，`0` 表示立即检查 |
+| `timeout_ms` | `float`                         | `-1`   | 等待的最大毫秒数。`<0` 表示无超时，`0` 表示立即检查；必须为有限数值 |
 
 #### 返回值
 
@@ -277,7 +297,8 @@ def as_completed(
 #### 异常
 
 - `TimeoutError`：如果在超时时间内没有 Future 完成
-- `TypeError`：如果 `timeout_ms` 不是数字类型
+- `TypeError`：如果 `timeout_ms` 不是数字类型（包括 `bool`）
+- `ValueError`：如果 `timeout_ms` 为 `NaN` 或无穷大
 
 #### 示例
 

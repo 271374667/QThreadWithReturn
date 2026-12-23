@@ -728,11 +728,19 @@ class TestQThreadWithReturn:
         def on_failure(exc):
             exception_captured.append(exc)
 
-        # 创建一个会超时的线程（设置较短的超时时间）
-        thread = QThreadWithReturn(slow_function, duration=1.0)
+        # 创建一个会超时的线程（协作式任务，响应 Qt 中断请求）
+        def interruptible_task():
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if QThread.currentThread().isInterruptionRequested():
+                    return "interrupted"
+                time.sleep(0.01)
+            return "completed"
+
+        thread = QThreadWithReturn(interruptible_task)
         thread.add_failure_callback(on_failure)
         # 启动线程
-        thread.start(200)  # 200ms 超时
+        thread.start(200)  # 200ms 超时（默认协作取消，不强制 terminate）
 
         # 等待超时发生
         wait_with_events(500)
@@ -769,11 +777,19 @@ class TestQThreadWithReturn:
             # 无参数回调也应该被触发
             callback_count.append(3)
 
-        thread = QThreadWithReturn(lambda: time.sleep(2))
+        def cooperative_task():
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if QThread.currentThread().isInterruptionRequested():
+                    return "interrupted"
+                time.sleep(0.01)
+            return "done"
+
+        thread = QThreadWithReturn(cooperative_task)
         thread.add_failure_callback(callback1)
         thread.add_failure_callback(callback2)
         thread.add_failure_callback(callback3)
-        thread.start(100)  # 100ms 超时
+        thread.start(100)  # 100ms 超时（默认协作取消，不强制 terminate）
 
         wait_with_events(300)
 

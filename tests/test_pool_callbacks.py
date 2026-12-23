@@ -321,8 +321,10 @@ class TestQThreadPoolExecutorCallbacks:
             wait_with_events(200)
 
             assert len(failures) == 2, f"Should have 2 failures, got {len(failures)}"
-            assert isinstance(failures[0], ZeroDivisionError), "First failure should be ZeroDivisionError"
-            assert isinstance(failures[1], IndexError), "Second failure should be IndexError"
+            assert {type(exc) for exc in failures} == {
+                ZeroDivisionError,
+                IndexError,
+            }
         finally:
             if not pool._shutdown:
                 pool.shutdown(wait=False, force_stop=True)
