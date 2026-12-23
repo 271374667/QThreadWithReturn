@@ -33,12 +33,14 @@
 """
 
 import contextlib
+import heapq
 import inspect
 import math
 import sys
 import threading
 import time
 import warnings
+import weakref
 from concurrent.futures import CancelledError, TimeoutError
 from typing import Callable, Any, Optional
 
@@ -56,6 +58,126 @@ def _validate_timeout_ms(timeout_ms: float, name: str = "timeout_ms") -> float:
     if not math.isfinite(normalized):
         raise ValueError(f"{name} must be finite")
     return normalized
+
+
+def _qthread_is_running(thread: Optional[QThread]) -> bool:
+    if thread is None:
+        return False
+    try:
+        return bool(thread.isRunning())
+    except (AttributeError, RuntimeError):
+        return False
+
+
+class _TimeoutHandle:
+    """Cancellable registration in the shared Python timeout scheduler."""
+
+    __slots__ = ("_scheduler", "_key", "_cancelled")
+
+    def __init__(self, scheduler: "_PythonTimeoutScheduler", key: int):
+        self._scheduler = scheduler
+        self._key = key
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        if self._cancelled:
+            return
+        self._cancelled = True
+        self._scheduler._cancel(self._key)
+
+
+class _PythonTimeoutScheduler:
+    """A single daemon thread multiplexing timeout callbacks for all futures.
+
+    The previous implementation created one ``threading.Timer`` thread per
+    timed future, doubling thread count for concurrent timeouts.  This
+    scheduler keeps a min-heap of deadlines and exits its thread when idle.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition(threading.Lock())
+        self._heap: list = []
+        self._active_keys: set = set()
+        self._seq = 0
+        self._thread: Optional[threading.Thread] = None
+
+    def schedule(
+            self, future: "QThreadWithReturn", delay_seconds: float
+    ) -> _TimeoutHandle:
+        deadline = time.monotonic() + max(0.0, delay_seconds)
+        future_ref = weakref.ref(future)
+        with self._condition:
+            self._seq += 1
+            key = self._seq
+            handle = _TimeoutHandle(self, key)
+            heapq.heappush(self._heap, (deadline, key, future_ref))
+            self._active_keys.add(key)
+            self._maybe_compact_locked()
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="QThreadWithReturn-TimeoutScheduler",
+                    daemon=True,
+                )
+                self._thread.start()
+            self._condition.notify()
+        return handle
+
+    def _cancel(self, key: int) -> None:
+        with self._condition:
+            was_active = key in self._active_keys
+            self._active_keys.discard(key)
+            if was_active:
+                self._maybe_compact_locked()
+                self._condition.notify()
+
+    def _maybe_compact_locked(self) -> None:
+        if len(self._heap) > 64 + 2 * len(self._active_keys):
+            self._heap = [
+                entry for entry in self._heap if entry[1] in self._active_keys
+            ]
+            heapq.heapify(self._heap)
+
+    def _run(self) -> None:
+        while True:
+            future: Optional["QThreadWithReturn"] = None
+            with self._condition:
+                while True:
+                    while self._heap and self._heap[0][1] not in self._active_keys:
+                        heapq.heappop(self._heap)
+                    if not self._heap:
+                        self._thread = None
+                        return
+                    deadline, key, future_ref = self._heap[0]
+                    now = time.monotonic()
+                    if deadline <= now:
+                        heapq.heappop(self._heap)
+                        self._active_keys.discard(key)
+                        future = future_ref()
+                        break
+                    self._condition.wait(deadline - now)
+            if future is not None:
+                try:
+                    future._on_timeout()
+                except BaseException as exc:
+                    print(f"Error in timeout callback: {exc}", file=sys.stderr)
+
+
+_PYTHON_TIMEOUT_SCHEDULER: Optional[_PythonTimeoutScheduler] = None
+_PYTHON_TIMEOUT_SCHEDULER_LOCK = threading.Lock()
+
+
+def _schedule_python_timeout(
+        future: "QThreadWithReturn", delay_seconds: float
+) -> _TimeoutHandle:
+    global _PYTHON_TIMEOUT_SCHEDULER
+    scheduler = _PYTHON_TIMEOUT_SCHEDULER
+    if scheduler is None:
+        with _PYTHON_TIMEOUT_SCHEDULER_LOCK:
+            if _PYTHON_TIMEOUT_SCHEDULER is None:
+                _PYTHON_TIMEOUT_SCHEDULER = _PythonTimeoutScheduler()
+            scheduler = _PYTHON_TIMEOUT_SCHEDULER
+    return scheduler.schedule(future, delay_seconds)
 
 
 class _MainThreadDispatcher(QObject):
@@ -78,22 +200,78 @@ class _MainThreadDispatcher(QObject):
 
 
 _MAIN_DISPATCHER: Optional[_MainThreadDispatcher] = None
+_MAIN_DISPATCHER_APP_ID: Optional[int] = None
 _MAIN_DISPATCHER_LOCK = threading.Lock()
+_APP_QUIT_HOOK_APP_ID: Optional[int] = None
 
 # Batched Qt cleanup queue: one timer drains cleanup requests for many futures.
 _QT_CLEANUP_QUEUE: list = []
 _QT_CLEANUP_LOCK = threading.Lock()
 _QT_CLEANUP_SCHEDULED: bool = False
+_QT_CLEANUP_APP_ID: Optional[int] = None
+
+
+def _on_app_about_to_quit() -> None:
+    """Release per-application global state before the Qt app is destroyed."""
+    global _MAIN_DISPATCHER, _MAIN_DISPATCHER_APP_ID
+    global _APP_QUIT_HOOK_APP_ID, _QT_CLEANUP_APP_ID
+
+    _drain_qt_cleanup_queue()
+    with _MAIN_DISPATCHER_LOCK:
+        dispatcher = _MAIN_DISPATCHER
+        _MAIN_DISPATCHER = None
+        _MAIN_DISPATCHER_APP_ID = None
+        _APP_QUIT_HOOK_APP_ID = None
+    with _QT_CLEANUP_LOCK:
+        _QT_CLEANUP_APP_ID = None
+    if dispatcher is not None:
+        with contextlib.suppress(RuntimeError, AttributeError):
+            dispatcher.deleteLater()
+
+
+def _install_app_quit_hook(app: Any) -> None:
+    global _APP_QUIT_HOOK_APP_ID
+    app_id = id(app)
+    if _APP_QUIT_HOOK_APP_ID == app_id:
+        return
+    try:
+        app.aboutToQuit.connect(
+            _on_app_about_to_quit, Qt.ConnectionType.DirectConnection
+        )
+    except Exception:
+        return
+    _APP_QUIT_HOOK_APP_ID = app_id
 
 
 def _enqueue_qt_cleanup(target: "QThreadWithReturn") -> None:
-    global _QT_CLEANUP_SCHEDULED
+    global _QT_CLEANUP_SCHEDULED, _QT_CLEANUP_APP_ID
+    app = QApplication.instance()
+    if app is None:
+        # The application disappeared before the timer could run.  Clean the
+        # target synchronously and drain any stale queued cleanup requests.
+        try:
+            target._perform_delayed_cleanup()
+        except BaseException as exc:
+            print(f"Error in batched Qt cleanup: {exc}", file=sys.stderr)
+        _drain_qt_cleanup_queue()
+        return
+
+    app_id = id(app)
     with _QT_CLEANUP_LOCK:
+        if _QT_CLEANUP_APP_ID != app_id:
+            # A new QApplication started while an old timer was pending.
+            _QT_CLEANUP_APP_ID = app_id
+            _QT_CLEANUP_SCHEDULED = False
         _QT_CLEANUP_QUEUE.append(target)
         if _QT_CLEANUP_SCHEDULED:
             return
         _QT_CLEANUP_SCHEDULED = True
-    QTimer.singleShot(0, _drain_qt_cleanup_queue)
+    try:
+        QTimer.singleShot(0, _drain_qt_cleanup_queue)
+    except BaseException:
+        with _QT_CLEANUP_LOCK:
+            _QT_CLEANUP_SCHEDULED = False
+        _drain_qt_cleanup_queue()
 
 
 def _drain_qt_cleanup_queue() -> None:
@@ -111,31 +289,55 @@ def _drain_qt_cleanup_queue() -> None:
 
 def _ensure_main_dispatcher() -> Optional[_MainThreadDispatcher]:
     """Create the main-thread dispatcher lazily on the main thread."""
-    global _MAIN_DISPATCHER
-    if _MAIN_DISPATCHER is not None:
+    global _MAIN_DISPATCHER, _MAIN_DISPATCHER_APP_ID
+    app = QApplication.instance()
+    if app is None:
+        return None
+    _install_app_quit_hook(app)
+    app_id = id(app)
+    if (
+            _MAIN_DISPATCHER is not None
+            and _MAIN_DISPATCHER_APP_ID == app_id
+    ):
         return _MAIN_DISPATCHER
     if threading.current_thread() != threading.main_thread():
         return None
     with _MAIN_DISPATCHER_LOCK:
-        if _MAIN_DISPATCHER is None and QApplication.instance() is not None:
+        app = QApplication.instance()
+        if app is None:
+            return None
+        app_id = id(app)
+        if _MAIN_DISPATCHER is None or _MAIN_DISPATCHER_APP_ID != app_id:
             _MAIN_DISPATCHER = _MainThreadDispatcher()
-    return _MAIN_DISPATCHER
+            _MAIN_DISPATCHER_APP_ID = app_id
+        return _MAIN_DISPATCHER
 
 
 def _dispatch_to_main_thread(fn: Callable[[], None]) -> bool:
     """Schedule *fn* on the Qt main thread, returning True when accepted."""
+    global _MAIN_DISPATCHER, _MAIN_DISPATCHER_APP_ID
     app = QApplication.instance()
     if app is None:
         return False
     if threading.current_thread() == threading.main_thread():
-        QTimer.singleShot(0, fn)
-        return True
+        try:
+            QTimer.singleShot(0, fn)
+            return True
+        except (RuntimeError, AttributeError, TypeError):
+            return False
     dispatcher = _MAIN_DISPATCHER
     if dispatcher is None:
         return False
-    dispatcher.dispatch(fn)
-    return True
-
+    try:
+        dispatcher.dispatch(fn)
+        return True
+    except (RuntimeError, AttributeError, TypeError):
+        # The dispatcher may outlive a destroyed QApplication.
+        with _MAIN_DISPATCHER_LOCK:
+            if _MAIN_DISPATCHER is dispatcher:
+                _MAIN_DISPATCHER = None
+                _MAIN_DISPATCHER_APP_ID = None
+        return False
 
 class QThreadWithReturn(QObject):
     """带返回值的 Qt 线程类。
@@ -227,12 +429,15 @@ class QThreadWithReturn(QObject):
         # instead of this future creating its own QThread/threading.Thread.
         self._pool_execution: bool = False
         self._pool_running: bool = False
+        self._pool_callable_started: bool = False
         self._pool_connection: Optional[Callable[[], None]] = None
         self._pool_managed: bool = False
+        self._pool_on_callable_returned: Optional[Callable[[], None]] = None
 
         # 超时管理
         self._timeout_timer: Optional[QTimer] = None
-        self._python_timeout_timer: Optional[threading.Timer] = None
+        self._python_timeout_timer: Optional[Any] = None
+        self._terminate_on_timeout: bool = False
 
         # 线程同步
         self._mutex: QMutex = QMutex()
@@ -253,7 +458,9 @@ class QThreadWithReturn(QObject):
         # SECURITY FIX: Cleanup re-entry protection
         self._cleanup_in_progress: bool = False
         self._cleanup_scheduled: bool = False
+        self._cleanup_done: bool = False
         self._cleanup_lock: threading.Lock = threading.Lock()
+        self._cleanup_state_lock: threading.Lock = threading.Lock()
         self._cancel_lock: threading.Lock = threading.Lock()
 
         # THREAD SAFETY FIX: Callback list protection
@@ -430,17 +637,19 @@ class QThreadWithReturn(QObject):
             thread.requestInterruption()
             if force_stop:
                 if self._wait_qt_thread_with_events(thread, 100):
+                    self._thread_really_finished = True
                     self._store_stopped_state(force_stopped=False)
                     self._dispatch_terminal()
-                    self._thread_really_finished = True
+                    self._schedule_cleanup()
                     return self.cancelled()
 
                 with contextlib.suppress(AttributeError, RuntimeError):
                     thread.quit()
                     if self._wait_qt_thread_with_events(thread, 200):
+                        self._thread_really_finished = True
                         self._store_stopped_state(force_stopped=False)
                         self._dispatch_terminal()
-                        self._thread_really_finished = True
+                        self._schedule_cleanup()
                         return self.cancelled()
 
                 with contextlib.suppress(AttributeError, RuntimeError):
@@ -460,32 +669,59 @@ class QThreadWithReturn(QObject):
                             file=sys.stderr
                         )
                         return True
+                    self._thread_really_finished = True
                     self._store_stopped_state(force_stopped=True)
                     self._dispatch_terminal()
-                    self._thread_really_finished = True
+                    self._schedule_cleanup()
 
         return self.cancelled()
 
-    def start(self, timeout_ms: float = -1) -> None:
+    def _cancel_pool_claimed_before_start(self) -> bool:
+        """Cancel a pool-claimed future whose callable has not started yet.
+
+        Used by ``QThreadPoolExecutor.shutdown(cancel_futures=True)`` for tasks
+        that were moved to the executor's ready queue but not yet picked up by
+        a worker.  The shared worker must never be terminated.
+        """
+        with self._cancel_lock:
+            if self._is_finished or self._pool_callable_started:
+                return False
+            self._cancel_requested = True
+        self._store_stopped_state(force_stopped=False)
+        self._dispatch_terminal()
+        return True
+
+    def start(
+            self,
+            timeout_ms: float = -1,
+            *,
+            terminate_on_timeout: bool = False,
+    ) -> None:
         """启动线程执行任务。
 
         Args:
             timeout_ms: 超时时间（毫秒）。`<0` 表示无超时，`0` 表示以最小
                 定时器延迟（约 1ms）立即触发超时检查。
+            terminate_on_timeout: 仅 Qt 后端有效。默认 ``False``：超时只请求
+                协作中断并在可调用返回后发布 ``TimeoutError``，绝不调用
+                ``QThread.terminate()``。显式设为 ``True`` 时才启用危险的
+                ``terminate()`` 最后手段（可能造成 CPython/Qt 状态不一致）。
 
         Raises:
             RuntimeError: 如果线程已在运行。
-            TypeError: 如果 timeout_ms 不是数字类型。
+            TypeError: 如果 timeout_ms 或 terminate_on_timeout 类型错误。
 
         Note:
-            超时后会自动调用 cancel(force_stop=True)。
-
-        Example:
-            >>> thread.start()        # 无超时
-            >>> thread.start(5000)    # 5秒超时
+            超时默认是协作式的。非协作的 Python 可调用会继续运行到自然返回，
+            在此期间 Future 保持非终态。
         """
         # 验证 timeout_ms 参数类型
         timeout_ms = _validate_timeout_ms(timeout_ms)
+        if not isinstance(terminate_on_timeout, bool):
+            raise TypeError(
+                "terminate_on_timeout must be a bool, got "
+                f"{type(terminate_on_timeout).__name__}"
+            )
 
         # Reserve this one-shot future atomically with cancel().  Without this
         # lock, an immediate cancel could be overwritten by the state reset
@@ -504,6 +740,7 @@ class QThreadWithReturn(QObject):
             self._thread_really_finished = False
             self._cancel_requested = False
             self._terminal_exception_on_stop = None
+            self._terminate_on_timeout = terminate_on_timeout
             self._completion_notified = False
             self._done_callbacks_dispatched = False
             self._failure_callbacks_dispatched = False
@@ -597,13 +834,11 @@ class QThreadWithReturn(QObject):
                         # 在标准线程模式下也要调用清理
                         self._on_thread_finished()
 
-                # 使用可取消的 Timer，避免每个任务永久保留一个睡眠线程。
+                # 使用共享超时调度器，而不是为每个任务创建一个 Timer 线程。
                 if timeout_ms >= 0:
-                    self._python_timeout_timer = threading.Timer(
-                        max(0.001, timeout_ms / 1000.0), self._on_timeout
+                    self._python_timeout_timer = _schedule_python_timeout(
+                        self, max(0.001, timeout_ms / 1000.0)
                     )
-                    self._python_timeout_timer.daemon = True
-                    self._python_timeout_timer.start()
 
                 # 启动工作线程
                 self._python_thread = threading.Thread(
@@ -639,13 +874,27 @@ class QThreadWithReturn(QObject):
         if self._cancel_requested:
             self._on_stopped()
             return
+        self._pool_callable_started = True
+        result: Any = None
+        error: Optional[BaseException] = None
         try:
             result = self._func(*self._args, **self._kwargs)
         except BaseException as exc:
+            error = exc
+        finally:
+            # Let the pool mark the worker available for scheduling the next
+            # task as soon as the callable itself returns, before callbacks
+            # and terminal notifications are dispatched.
+            marker = self._pool_on_callable_returned
+            self._pool_on_callable_returned = None
+            if marker is not None:
+                with contextlib.suppress(BaseException):
+                    marker()
+        if error is not None:
             if self._is_finished or self._cancel_requested:
                 self._on_stopped()
             else:
-                self._on_error(exc)
+                self._on_error(error)
         else:
             if self._is_finished or self._cancel_requested:
                 self._on_stopped()
@@ -668,17 +917,22 @@ class QThreadWithReturn(QObject):
     def _fail_start(self, exception: BaseException) -> None:
         """Publish an infrastructure failure from ``start()`` exactly once."""
         thread = self._thread
+        thread_still_running = False
         if thread is not None:
             with contextlib.suppress(Exception):
                 if thread.isRunning():
                     thread.requestInterruption()
                     thread.quit()
-                    thread.wait(1000)
+                    thread_still_running = not thread.wait(1000)
 
-        self._thread_really_finished = True
+        self._thread_really_finished = not thread_still_running
         if not self._is_finished:
             self._on_error_impl(exception)
-        self._perform_delayed_cleanup()
+        if not thread_still_running:
+            self._perform_delayed_cleanup()
+        # If the thread is still running, keep references alive: deleting a
+        # running QThread is fatal. When signals are connected,
+        # _on_thread_finished() will schedule cleanup after it exits.
 
     def result(self, timeout_ms: float = -1) -> Any:
         """获取任务执行结果。
@@ -721,7 +975,7 @@ class QThreadWithReturn(QObject):
                         self._wait_qt_thread_with_events(thread, 100)
                 self._cleanup_timeout_timer()
                 app.processEvents()
-            if self._exception:
+            if self._exception is not None:
                 raise self._exception
             if self._is_cancelled or self._is_force_stopped:
                 raise CancelledError()
@@ -772,7 +1026,7 @@ class QThreadWithReturn(QObject):
 
         # Final state checks after wait
         # Check exception first to allow timeout errors to propagate correctly
-        if self._exception:
+        if self._exception is not None:
             raise self._exception
         if self._is_cancelled or self._is_force_stopped:
             raise CancelledError()
@@ -803,7 +1057,7 @@ class QThreadWithReturn(QObject):
 
         # 转换为整数毫秒
         # Check if task has exception first (timeout errors should propagate)
-        if self._is_finished and self._exception:
+        if self._is_finished and self._exception is not None:
             return self._exception
         if self._is_cancelled or self._is_force_stopped:
             raise CancelledError()
@@ -811,7 +1065,7 @@ class QThreadWithReturn(QObject):
             if not self.wait(timeout_ms):
                 raise TimeoutError()
         # After waiting, check exception first
-        if self._exception:
+        if self._exception is not None:
             return self._exception
         if self._is_cancelled or self._is_force_stopped:
             raise CancelledError()
@@ -875,7 +1129,13 @@ class QThreadWithReturn(QObject):
         if not self._started:
             return False
         if self._pool_execution:
-            return self._thread_really_finished and not self._pool_running
+            if self._thread_really_finished:
+                return True
+            # A pending/claimed task that was terminalized before its callable
+            # ever started is already stopped.
+            if self._is_finished and not self._pool_callable_started:
+                return True
+            return False
         if self._thread_really_finished:
             return True
         if self._use_qt_mode:
@@ -1019,9 +1279,12 @@ class QThreadWithReturn(QObject):
 
         params = list(sig.parameters.values())
 
-        # 过滤掉self参数（类方法的第一个参数）
-        if params and params[0].name == "self":
-            params = params[1:]
+        # 仅对未绑定方法剥离 self；普通函数即使首参名为 self 也应接收结果。
+        # （已绑定方法的 signature 本身已不含 self。）
+        if params and params[0].name == "self" and inspect.isfunction(callback):
+            qualname = getattr(callback, "__qualname__", "")
+            if "." in qualname and "<locals>" not in qualname:
+                params = params[1:]
 
         required_keyword_only = [
             p.name
@@ -1245,8 +1508,11 @@ class QThreadWithReturn(QObject):
                 if param_count == 0:
                     callback()
                 else:
-                    # 多参数情况：只传递异常作为第一个参数，其他参数使用默认值
-                    callback(exception)
+                    # 多参数签名缺少的必需位置参数用 None 占位，避免注册
+                    # 成功却在运行期必然 TypeError；推荐 failure callback
+                    # 仅声明 0 或 1 个参数。
+                    padding = (None,) * max(0, param_count - 1)
+                    callback(exception, *padding)
         except BaseException as e:
             print(f"Error in failure callback: {e}", file=sys.stderr)
 
@@ -1389,9 +1655,10 @@ class QThreadWithReturn(QObject):
 
     def _schedule_cleanup(self) -> None:
         """Schedule resource cleanup at most once, batching Qt cleanups."""
-        if self._cleanup_scheduled:
-            return
-        self._cleanup_scheduled = True
+        with self._cleanup_state_lock:
+            if self._cleanup_scheduled or self._cleanup_done:
+                return
+            self._cleanup_scheduled = True
         app = QApplication.instance()
         if app is not None and self._use_qt_mode:
             if threading.current_thread() == threading.main_thread():
@@ -1402,6 +1669,28 @@ class QThreadWithReturn(QObject):
                 self._perform_delayed_cleanup()
         else:
             self._perform_delayed_cleanup()
+
+    def _schedule_cleanup_retry(self) -> None:
+        """Retry cleanup after unexpected lock contention."""
+        def retry() -> None:
+            self._schedule_cleanup()
+
+        app = QApplication.instance()
+        if app is not None and self._use_qt_mode:
+            def schedule_qt_retry() -> None:
+                try:
+                    QTimer.singleShot(50, retry)
+                except (RuntimeError, AttributeError, TypeError):
+                    retry()
+
+            if threading.current_thread() == threading.main_thread():
+                schedule_qt_retry()
+            elif not _dispatch_to_main_thread(schedule_qt_retry):
+                retry()
+        else:
+            timer = threading.Timer(0.05, retry)
+            timer.daemon = True
+            timer.start()
 
     def _perform_delayed_cleanup(self) -> None:
         """Execute cleanup after ensuring _on_finished() has completed"""
@@ -1459,7 +1748,12 @@ class QThreadWithReturn(QObject):
                 app.processEvents()
 
     def _on_timeout(self) -> None:
-        """处理超时 - 触发 TimeoutError 异常"""
+        """处理超时 - 触发 TimeoutError 异常。
+
+        默认行为是协作式取消：请求中断并在可调用自然返回后发布
+        ``TimeoutError``，不调用 ``QThread.terminate()``。只有显式
+        ``start(..., terminate_on_timeout=True)`` 才启用最后的强杀手段。
+        """
         # Atomically arbitrate timeout and explicit cancellation so one cannot
         # overwrite the other's terminal outcome.
         with self._cancel_lock:
@@ -1478,40 +1772,62 @@ class QThreadWithReturn(QObject):
         if worker is not None:
             worker._should_stop = True
 
+        if not self._use_qt_mode:
+            # A Python thread cannot be killed safely. Its worker observes
+            # _should_stop after the callable returns and publishes TimeoutError
+            # then, avoiding a false terminal state while code is still running.
+            return
+
         thread = self._thread
-        if self._use_qt_mode and thread is not None and thread.isRunning():
+        if self._terminate_on_timeout:
+            if _qthread_is_running(thread):
+                with contextlib.suppress(Exception):
+                    thread.requestInterruption()
+                    stopped = self._wait_qt_thread_with_events(thread, 100)
+                    if not stopped:
+                        warnings.warn(
+                            "QThread.terminate() is a last-resort operation and may "
+                            "leave application resources inconsistent",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        thread.terminate()
+                        stopped = self._wait_qt_thread_with_events(thread, 1000)
+                        if not stopped:
+                            print(
+                                "Warning: Thread did not terminate after timeout; "
+                                "the future remains non-terminal",
+                                file=sys.stderr,
+                            )
+                    if stopped:
+                        self._on_stopped()
+                        self._on_thread_finished()
+            elif not self._is_finished:
+                self._on_stopped()
+            return
+
+        # Cooperative timeout path (default): request interruption, give a
+        # short grace window while pumping Qt events, but never terminate a
+        # Python thread. If the callable ignores the request, the worker
+        # publishes TimeoutError once it naturally returns.
+        if thread is not None:
             with contextlib.suppress(Exception):
                 thread.requestInterruption()
-                stopped = self._wait_qt_thread_with_events(thread, 100)
-                if not stopped:
-                    warnings.warn(
-                        "QThread.terminate() is a last-resort operation and may "
-                        "leave application resources inconsistent",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    thread.terminate()
-                    stopped = self._wait_qt_thread_with_events(thread, 1000)
-                    if not stopped:
-                        print(
-                            "Warning: Thread did not terminate after timeout; "
-                            "the future remains non-terminal",
-                            file=sys.stderr,
-                        )
-                if stopped:
-                    self._on_stopped()
-                    self._on_thread_finished()
-        elif self._use_qt_mode and not self._is_finished:
-            # The Qt timer can race with QThread.finished.  In that window there
+        if _qthread_is_running(thread):
+            stopped = self._wait_qt_thread_with_events(thread, 100)
+            if stopped:
+                self._on_stopped()
+                self._on_thread_finished()
+        elif not self._is_finished:
+            # The Qt timer can race with QThread.finished. In that window there
             # is no running thread left to emit the stopped signal, so publish
             # the timeout directly instead of leaving the Future pending.
-            if thread is None or self._thread_really_finished or not thread.isRunning():
+            if (
+                    thread is None
+                    or self._thread_really_finished
+                    or not _qthread_is_running(thread)
+            ):
                 self._on_stopped()
-        # A Python thread cannot be killed safely. Its worker observes
-        # _should_stop after the callable returns and publishes TimeoutError
-        # then, avoiding a false terminal state while code is still executing.
-        # For the standard backend the timeout request is therefore only
-        # recorded here; _on_stopped() runs from the worker's stopped path.
 
     def _call_callback_with_result(
             self, callback: Callable, result: Any, param_count: int, callback_name: str
@@ -1573,91 +1889,107 @@ class QThreadWithReturn(QObject):
 
         if not self._cleanup_lock.acquire(timeout=1.0):
             print(
-                "Warning: Cleanup lock acquisition timed out; cleanup skipped",
+                "Warning: Cleanup lock acquisition timed out; cleanup will retry",
                 file=sys.stderr,
             )
+            with contextlib.suppress(Exception):
+                with self._cleanup_state_lock:
+                    if not self._cleanup_done:
+                        self._cleanup_scheduled = False
+                self._schedule_cleanup_retry()
             return
 
+        completed = False
         try:
-            # Re-entry guard: check if cleanup already completed
-            if self._cleanup_in_progress:
+            # Re-entry/completion guard: cleanup is idempotent.
+            if self._cleanup_done or self._cleanup_in_progress:
                 return
             self._cleanup_in_progress = True
+            try:
+                # Snapshot and detach references first so concurrent readers never
+                # observe a half-cleared object graph.
+                worker = getattr(self, "_worker", None)
+                thread = getattr(self, "_thread", None)
+                self._worker = None
+                self._thread = None
+                self._python_thread = None
 
-            # Snapshot and detach references first so concurrent readers never
-            # observe a half-cleared object graph.
-            worker = getattr(self, "_worker", None)
-            thread = getattr(self, "_thread", None)
-            self._worker = None
-            self._thread = None
-            self._python_thread = None
+                # 1. 清理超时定时器
+                self._cleanup_timeout_timer()
 
-            # 1. 清理超时定时器
-            self._cleanup_timeout_timer()
+                # 2. 设置完成事件
+                with contextlib.suppress(Exception):
+                    if (
+                            hasattr(self, "_completion_event")
+                            and self._completion_event is not None
+                    ):
+                        self._ensure_completion_event().set()
 
-            # 2. 设置完成事件
-            with contextlib.suppress(Exception):
-                if (
-                        hasattr(self, "_completion_event")
-                        and self._completion_event is not None
-                ):
-                    self._ensure_completion_event().set()
+                # 3. 断开 worker 信号并清理父级回调引用
+                if worker is not None:
+                    if self._signals_connected:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", RuntimeWarning)
+                            for signal_name in (
+                                    "_finished_signal",
+                                    "_error_signal",
+                                    "_stopped_signal",
+                            ):
+                                signal = getattr(worker, signal_name, None)
+                                if signal is not None:
+                                    with contextlib.suppress(RuntimeError, TypeError):
+                                        signal.disconnect()
 
-            # 3. 断开 worker 信号并清理父级回调引用
-            if worker is not None:
-                if self._signals_connected:
+                    for callback_name in (
+                            "_parent_result_callback",
+                            "_parent_error_callback",
+                            "_parent_stopped_callback",
+                            "_parent_state_result_callback",
+                            "_parent_state_error_callback",
+                            "_parent_state_stopped_callback",
+                    ):
+                        if hasattr(worker, callback_name):
+                            setattr(worker, callback_name, None)
+
+                # 4. 断开 thread 信号
+                if thread is not None and self._signals_connected:
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", RuntimeWarning)
-                        for signal_name in (
-                                "_finished_signal",
-                                "_error_signal",
-                                "_stopped_signal",
-                        ):
-                            signal = getattr(worker, signal_name, None)
+                        for signal_name in ("started", "finished"):
+                            signal = getattr(thread, signal_name, None)
                             if signal is not None:
                                 with contextlib.suppress(RuntimeError, TypeError):
                                     signal.disconnect()
 
-                for callback_name in (
-                        "_parent_result_callback",
-                        "_parent_error_callback",
-                        "_parent_stopped_callback",
-                        "_parent_state_result_callback",
-                        "_parent_state_error_callback",
-                        "_parent_state_stopped_callback",
-                ):
-                    if hasattr(worker, callback_name):
-                        setattr(worker, callback_name, None)
+                # 5. 延迟清理 Qt 对象（仅 Qt 后端拥有这些对象的生命周期）
+                # A QApplication may exist while this Future intentionally uses the
+                # standard backend (for example, start() called from a worker thread).
+                # Only Qt-owned objects may be deferred with deleteLater().
+                has_qt_app = QApplication.instance() is not None and self._use_qt_mode
+                if has_qt_app:
+                    if worker is not None:
+                        with contextlib.suppress(RuntimeError, AttributeError):
+                            worker.deleteLater()
+                    if thread is not None:
+                        with contextlib.suppress(RuntimeError, AttributeError):
+                            thread.deleteLater()
 
-            # 4. 断开 thread 信号
-            if thread is not None and self._signals_connected:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    for signal_name in ("started", "finished"):
-                        signal = getattr(thread, signal_name, None)
-                        if signal is not None:
-                            with contextlib.suppress(RuntimeError, TypeError):
-                                signal.disconnect()
+                # 6. 清除回调引用（只在 force_stop 时）
+                if self._is_force_stopped:
+                    with self._callbacks_lock:
+                        self._done_callbacks.clear()
+                        self._failure_callbacks.clear()
 
-            # 5. 延迟清理 Qt 对象（仅 Qt 后端拥有这些对象的生命周期）
-            # A QApplication may exist while this Future intentionally uses the
-            # standard backend (for example, start() called from a worker thread).
-            # Only Qt-owned objects may be deferred with deleteLater().
-            has_qt_app = QApplication.instance() is not None and self._use_qt_mode
-            if has_qt_app:
-                if worker is not None:
-                    with contextlib.suppress(RuntimeError, AttributeError):
-                        worker.deleteLater()
-                if thread is not None:
-                    with contextlib.suppress(RuntimeError, AttributeError):
-                        thread.deleteLater()
-
-            # 6. 清除回调引用（只在 force_stop 时）
-            if self._is_force_stopped:
-                with self._callbacks_lock:
-                    self._done_callbacks.clear()
-                    self._failure_callbacks.clear()
-
+                completed = True
+            finally:
+                self._cleanup_in_progress = False
+                if completed:
+                    self._cleanup_done = True
+        except BaseException:
+            with contextlib.suppress(Exception):
+                with self._cleanup_state_lock:
+                    self._cleanup_scheduled = False
+            raise
         finally:
             # Always release cleanup lock
             with contextlib.suppress(Exception):

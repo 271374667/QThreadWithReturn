@@ -119,9 +119,11 @@ class QThreadPoolExecutor:
         self._pending_tasks = deque()
         self._ready_tasks = deque()
         self._running_workers: int = 0
+        self._busy_workers: int = 0
         self._thread_counter = 0
         self._worker_threads: list[threading.Thread] = []
         self._worker_counter = 0
+        self._worker_local = threading.local()
         self._waiting_for_shutdown = False  # Track if shutdown(wait=True) is in progress
         self._stop_scheduling = False
 
@@ -195,7 +197,12 @@ class QThreadPoolExecutor:
                 QApplication.instance() is not None
                 and threading.current_thread() == threading.main_thread()
             )
-            future = QThreadWithReturn(fn, *args, **kwargs)
+            # Do not pass task kwargs through QThreadWithReturn.__init__: its
+            # constructor owns ``initializer``/``initargs``/``thread_name``,
+            # which would silently swallow task arguments with those names.
+            future = QThreadWithReturn(fn)
+            future._args = args
+            future._kwargs = kwargs
             future._configure_for_pool_execution(use_qt_mode)
             if use_qt_mode:
                 _ensure_main_dispatcher()
@@ -203,7 +210,6 @@ class QThreadPoolExecutor:
                 # A new submission starts a new work batch.
                 self._done_callbacks_executed = False
             self._pending_tasks.append(future)
-            self._spawn_worker_locked()
             self._try_start_tasks()
             return future
 
@@ -224,7 +230,35 @@ class QThreadPoolExecutor:
             daemon=True,
         )
         self._worker_threads.append(worker)
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            with contextlib.suppress(ValueError):
+                self._worker_threads.remove(worker)
+            raise
+
+    def _ensure_workers_locked(self) -> None:
+        """Spawn workers only when ready tasks outnumber available workers.
+
+        A worker is considered available from the moment its callable returns
+        (before callback dispatch), so quick sequential submit/result loops
+        reuse the existing worker instead of growing the thread list.
+        """
+        while (
+                len(self._worker_threads) < self._max_workers
+                and len(self._ready_tasks)
+                > len(self._worker_threads) - self._busy_workers
+        ):
+            self._spawn_worker_locked()
+
+    def _fill_ready_locked(self) -> None:
+        """Move claimable pending tasks into the ready queue."""
+        while self._pending_tasks and self._running_workers < self._max_workers:
+            future = self._pending_tasks.popleft()
+            if future.done():
+                continue
+            if not self._claim_future_locked(future):
+                continue
 
     def _worker_loop(self, thread_name: str) -> None:
         """Persistent worker loop: runs initializer once, then reuses thread."""
@@ -247,13 +281,35 @@ class QThreadPoolExecutor:
                         return
                     if self._ready_tasks:
                         future = self._ready_tasks.popleft()
+                        self._busy_workers += 1
                         break
-                    if self._shutdown:
+                    if self._shutdown and not self._pending_tasks:
                         return
+                    if (
+                            self._pending_tasks
+                            and self._running_workers < self._max_workers
+                    ):
+                        self._fill_ready_locked()
+                        self._ensure_workers_locked()
+                        if self._ready_tasks:
+                            continue
                     self._pool_condition.wait()
 
             if future is None:
                 continue
+            available = False
+
+            def mark_worker_available() -> None:
+                nonlocal available
+                if available:
+                    return
+                available = True
+                with self._pool_condition:
+                    self._busy_workers -= 1
+                    self._pool_condition.notify_all()
+
+            future._pool_on_callable_returned = mark_worker_available
+            self._worker_local.future = future
             try:
                 if initializer_error is not None:
                     future._publish_pool_initializer_error(initializer_error)
@@ -264,8 +320,11 @@ class QThreadPoolExecutor:
                     with contextlib.suppress(BaseException):
                         future._on_error(exc)
             finally:
+                future._pool_on_callable_returned = None
+                mark_worker_available()
                 with contextlib.suppress(BaseException):
                     future._finish_pool_execution()
+                self._worker_local.future = None
 
     def _claim_future_locked(self, future: QThreadWithReturn) -> bool:
         """Claim a pending future for scheduling and register accounting."""
@@ -319,13 +378,12 @@ class QThreadPoolExecutor:
             if self._stop_scheduling:
                 self._pool_condition.notify_all()
                 return
-            if not self._self_reference and (self._active_futures or self._pending_tasks):
+            if not self._self_reference and (
+                    self._active_futures or self._pending_tasks or self._ready_tasks
+            ):
                 self._self_reference = self
-            while self._pending_tasks and self._running_workers < self._max_workers:
-                future = self._pending_tasks.popleft()
-                if future.done():
-                    continue
-                self._claim_future_locked(future)
+            self._fill_ready_locked()
+            self._ensure_workers_locked()
             self._pool_condition.notify_all()
 
     def shutdown(
@@ -338,11 +396,14 @@ class QThreadPoolExecutor:
         """关闭线程池。
 
         Args:
-            wait: 如果为 True，阻塞直到任务完成。与
-                ``concurrent.futures.ThreadPoolExecutor.shutdown`` 一致。
-            cancel_futures: 如果为 True，取消所有待处理的任务。
+            wait: 如果为 True，阻塞直到所有已提交任务完成（正常关闭时）。
+            与 ``concurrent.futures.ThreadPoolExecutor.shutdown`` 一致。
+            cancel_futures: 如果为 True，取消所有尚未开始执行的任务（包括
+                尚未被 worker 取走的已 claim 任务）。
             force_stop: 如果为 True，尝试停止所有已启动任务。此选项是本库扩展，
-                不能保证正在运行的 Python 调用立即停止。
+                不能保证正在运行的 Python 调用立即停止。由于共享 worker
+                不会被强杀，``force_stop=True`` 时 ``wait`` 会被忽略并立即返回
+                取消终态；如需等待真实执行停止，请轮询 Future.is_stopped()。
 
         优先级说明:
             1. force_stop=True: 尝试停止活跃任务，并取消待处理任务。
@@ -351,7 +412,10 @@ class QThreadPoolExecutor:
 
         Note:
             - shutdown 后不能再提交新任务
-            - force_stop=True 不会在真实线程退出前标记任务完成
+            - force_stop=True 会立即发布取消终态，但底层 Python 调用可能仍在
+              运行；wait=True 在 force_stop=True 下不等待真实调用结束
+            - 不要在池 worker 任务内部调用 shutdown(wait=True)；若该 worker
+              仍有排队/执行中的工作会立即抛出 RuntimeError 避免自锁
             - wait=True 会发出警告，因为可能导致UI无响应
             - 池级别完成回调会在所有任务完成后自动触发
 
@@ -368,37 +432,76 @@ class QThreadPoolExecutor:
         """
 
         if wait:
-            warnings.warn(
-                "Setting wait=True will block until all tasks complete, "
-                "which may cause UI freezing and application unresponsiveness.",
-                UserWarning,
-                stacklevel=2
-            )
+            with self._pool_lock:
+                if threading.current_thread() in self._worker_threads:
+                    local_future = getattr(self._worker_local, "future", None)
+                    if (
+                            (local_future is not None
+                             and local_future in self._active_futures)
+                            or self._pending_tasks
+                            or self._ready_tasks
+                    ):
+                        raise RuntimeError(
+                            "cannot call shutdown(wait=True) from a pool worker "
+                            "thread while work is queued or executing"
+                        )
+
+            if force_stop:
+                warnings.warn(
+                    "Setting wait=True will block until all tasks complete, "
+                    "which may cause UI freezing and application unresponsiveness; "
+                    "wait is ignored when force_stop=True because running Python "
+                    "callables cannot be safely stopped.",
+                    UserWarning,
+                    stacklevel=2
+                )
+            else:
+                warnings.warn(
+                    "Setting wait=True will block until all tasks complete, "
+                    "which may cause UI freezing and application unresponsiveness.",
+                    UserWarning,
+                    stacklevel=2
+                )
 
         with self._pool_lock:
             self._shutdown = True
 
             pending_to_cancel = []
+            ready_to_cancel = []
+            active_to_stop = []
             if force_stop or cancel_futures:
                 self._stop_scheduling = True
                 pending_to_cancel = list(self._pending_tasks)
                 self._pending_tasks.clear()
-            active_to_stop = list(self._active_futures) if force_stop else []
+                ready_to_cancel = list(self._ready_tasks)
+                self._ready_tasks.clear()
+            if force_stop:
+                active_to_stop = list(self._active_futures)
             self._pool_condition.notify_all()
 
         for future in pending_to_cancel:
             with contextlib.suppress(Exception):
                 future.cancel(force_stop=False)
 
-        for future in active_to_stop:
-            with contextlib.suppress(Exception):
-                future.cancel(force_stop=True, _warn_on_terminate=False)
+        if force_stop:
+            for future in active_to_stop:
+                with contextlib.suppress(Exception):
+                    future.cancel(force_stop=True, _warn_on_terminate=False)
+        else:
+            for future in ready_to_cancel:
+                with contextlib.suppress(Exception):
+                    if not future._cancel_pool_claimed_before_start():
+                        if not future.done():
+                            future.cancel(force_stop=True, _warn_on_terminate=False)
 
         # A normal shutdown must continue draining already submitted work.
         if not self._stop_scheduling:
             self._try_start_tasks()
 
-        if wait:
+        # force_stop publishes cancellation immediately for pool futures (shared
+        # workers are never terminated), so wait=True cannot wait for the real
+        # callable; this contract is explicitly documented and warned above.
+        if wait and not force_stop:
             self._waiting_for_shutdown = True
             try:
                 while True:
@@ -408,23 +511,22 @@ class QThreadPoolExecutor:
                         and threading.current_thread() == threading.main_thread()
                     )
                     with self._pool_condition:
-                        if not self._active_futures and not self._pending_tasks:
+                        if (
+                                not self._active_futures
+                                and not self._pending_tasks
+                                and not self._ready_tasks
+                        ):
                             break
                         self._pool_condition.wait(
                             timeout=0.005 if on_qt_main else 0.5
                         )
                     if on_qt_main and app is not None:
                         app.processEvents()
-                # Reap idle workers with a bounded wait so normal shutdowns
-                # release threads promptly without blocking on detached tasks.
-                join_deadline = time.monotonic() + 0.2
+                current = threading.current_thread()
                 for worker in list(self._worker_threads):
-                    if worker is threading.current_thread():
+                    if worker is current:
                         continue
-                    remaining = join_deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    worker.join(timeout=remaining)
+                    worker.join()
             finally:
                 self._waiting_for_shutdown = False
 
@@ -534,7 +636,11 @@ class QThreadPoolExecutor:
             局部变量池特别有用。
         """
         with self._pool_lock:
-            return not self._active_futures and not self._pending_tasks
+            return (
+                    not self._active_futures
+                    and not self._pending_tasks
+                    and not self._ready_tasks
+            )
 
     def _schedule_done_callback(self, callback: Callable) -> None:
         """Execute or queue a pool completion callback safely."""
@@ -587,7 +693,12 @@ class QThreadPoolExecutor:
     def _release_self_reference(self) -> None:
         """Release pool self-reference after callbacks have executed."""
         with self._pool_lock:
-            if self._done_callbacks_executed and not self._active_futures and not self._pending_tasks:
+            if (
+                    self._done_callbacks_executed
+                    and not self._active_futures
+                    and not self._pending_tasks
+                    and not self._ready_tasks
+            ):
                 self._self_reference = None
 
     def _validate_callback(self, callback: Callable, name: str) -> int:
