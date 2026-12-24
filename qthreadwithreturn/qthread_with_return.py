@@ -603,6 +603,13 @@ class QThreadWithReturn(QObject):
         # 备用同步机制（用于无Qt应用时）- 延迟初始化以避免PySide6导入钩子递归
         self._completion_event: Optional[threading.Event] = None
         self._completion_event_lock: threading.Lock = threading.Lock()
+        # 终态派发完成事件：仅非 Qt 同步回调后端使用，在用户回调执行完后置位；
+        # Qt 模式保留既有异步递送契约，不额外分配事件对象。
+        self._terminal_dispatch_event: Optional[threading.Event] = None
+        # 当前正在执行本任务终态回调的线程标识，用于识别回调内部重入 wait()。
+        self._terminal_dispatch_thread_id: Optional[int] = None
+        # 池任务可调用所在的 worker 线程标识，用于避免 worker 内 wait() 自锁。
+        self._pool_worker_thread_id: Optional[int] = None
 
         # Internal completion observers are used by QThreadPoolExecutor.  They
         # deliberately do not rely on Qt signal delivery, so the standard
@@ -639,6 +646,47 @@ class QThreadWithReturn(QObject):
             if self._completion_event is None:
                 self._completion_event = threading.Event()
             return self._completion_event
+
+    def _ensure_terminal_dispatch_event(self) -> threading.Event:
+        """延迟初始化终态派发完成事件（复用完成事件锁，避免每实例额外锁）。"""
+        with self._completion_event_lock:
+            if self._terminal_dispatch_event is None:
+                self._terminal_dispatch_event = threading.Event()
+            return self._terminal_dispatch_event
+
+    def _mark_terminal_dispatch_complete(self) -> None:
+        """标记非 Qt 同步终态回调已执行完成。"""
+        self._ensure_terminal_dispatch_event().set()
+
+    def _is_terminal_dispatch_complete(self) -> bool:
+        """返回终态派发完成事件是否已置位。"""
+        with self._completion_event_lock:
+            event = self._terminal_dispatch_event
+        return event is not None and event.is_set()
+
+    def _wait_without_joinable_thread(self, timeout_ms: float) -> bool:
+        """在无可用真实 python 线程可 join 时等待任务终态与回调派发完成。
+
+        覆盖 start() 进行中（后端模式尚未发布）与 _fail_start() 中 python
+        线程尚未真正启动的竞态：不能对未启动线程调用 join()，否则会抛
+        RuntimeError；改为等待完成事件，非 Qt 后端继续等待同步回调派发完成。
+        """
+        if timeout_ms == 0:
+            return self._is_finished
+        wait_timeout = None if timeout_ms < 0 else timeout_ms / 1000.0
+        started_at = time.monotonic()
+        state_ready = self._ensure_completion_event().wait(wait_timeout)
+        if state_ready and self._use_qt_mode:
+            # Qt 模式用户回调异步递到主线程：逻辑完成即可返回。
+            return self._is_finished or self._thread_really_finished
+        if state_ready and not self._is_terminal_dispatch_complete():
+            dispatch_event = self._ensure_terminal_dispatch_event()
+            if timeout_ms < 0:
+                dispatch_event.wait(None)
+            else:
+                remaining = wait_timeout - (time.monotonic() - started_at)
+                dispatch_event.wait(max(0.0, remaining))
+        return self._is_finished or self._thread_really_finished
 
     def _add_internal_done_callback(self, callback: Callable[[], None]) -> None:
         """Register an executor-owned completion observer."""
@@ -1053,6 +1101,7 @@ class QThreadWithReturn(QObject):
 
     def _execute_pool_task(self) -> None:
         """Run the callable on the pool worker that claimed this future."""
+        self._pool_worker_thread_id = threading.get_ident()
         # 原子地检查终态/取消请求并置位“可调用已开始”，避免取消线程在
         # 检查与置位之间插入后任务仍被执行；状态发布在锁外进行。
         with self._cancel_lock:
@@ -1097,6 +1146,7 @@ class QThreadWithReturn(QObject):
     def _finish_pool_execution(self) -> None:
         """Finalize worker-owned future state after its callable returns."""
         self._pool_running = False
+        self._pool_worker_thread_id = None
         self._thread_really_finished = True
         with contextlib.suppress(BaseException):
             self._perform_delayed_cleanup()
@@ -1112,9 +1162,11 @@ class QThreadWithReturn(QObject):
                     thread.quit()
                     thread_still_running = not thread.wait(1000)
 
-        self._thread_really_finished = not thread_still_running
         if not self._is_finished:
             self._on_error_impl(exception)
+        # 终态错误回调派发完成后再发布“真实完成”标记，避免其他线程的
+        # wait() 在启动失败错误回调执行完之前提前返回。
+        self._thread_really_finished = not thread_still_running
         if not thread_still_running:
             self._perform_delayed_cleanup()
         # If the thread is still running, keep references alive: deleting a
@@ -1384,6 +1436,17 @@ class QThreadWithReturn(QObject):
         if self._is_cancelled or self._is_force_stopped:
             return True
 
+        current_thread_id = threading.get_ident()
+        # 任务自身终态回调/池 worker 线程内重入 wait() 时不能等待自身完成事件，
+        # 直接按当前已发布的完成状态返回，避免自等待死锁。
+        if self._terminal_dispatch_thread_id == current_thread_id:
+            return self._is_finished or self._thread_really_finished
+        if (
+                self._pool_execution
+                and self._pool_worker_thread_id == current_thread_id
+        ):
+            return self._is_finished or self._thread_really_finished
+
         if self._pool_execution:
             if timeout_ms == 0:
                 result = self._is_finished
@@ -1395,11 +1458,26 @@ class QThreadWithReturn(QObject):
                 )
                 event = self._ensure_completion_event()
                 if not on_main:
-                    # 非 Qt 主线程无需泵事件，直接阻塞等待完成事件。
+                    # 非 Qt 主线程无需泵事件，直接阻塞等待完成事件；
+                    # 非 Qt 回调在池 worker 内同步执行，还需等待终态派发完成。
                     wait_timeout = (
                         None if timeout_ms < 0 else timeout_ms / 1000.0
                     )
-                    event.wait(wait_timeout)
+                    started_at = time.monotonic()
+                    state_ready = event.wait(wait_timeout)
+                    if (
+                            state_ready
+                            and not self._use_qt_mode
+                            and not self._is_terminal_dispatch_complete()
+                    ):
+                        dispatch_event = self._ensure_terminal_dispatch_event()
+                        if timeout_ms < 0:
+                            dispatch_event.wait(None)
+                        else:
+                            remaining = wait_timeout - (
+                                time.monotonic() - started_at
+                            )
+                            dispatch_event.wait(max(0.0, remaining))
                 else:
                     deadline = (
                         None if timeout_ms < 0
@@ -1417,14 +1495,46 @@ class QThreadWithReturn(QObject):
                             break
                         if app is not None:
                             app.processEvents()
-                result = self._is_finished or self._thread_really_finished
+                    if (
+                            not self._use_qt_mode
+                            and self._is_finished
+                            and not self._is_terminal_dispatch_complete()
+                    ):
+                        dispatch_event = self._ensure_terminal_dispatch_event()
+                        while not dispatch_event.is_set():
+                            if deadline is None:
+                                slice_seconds = 0.005
+                            else:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                slice_seconds = min(0.005, remaining)
+                            if dispatch_event.wait(slice_seconds):
+                                break
+                            if app is not None:
+                                app.processEvents()
+                if self._use_qt_mode:
+                    result = self._is_finished or self._thread_really_finished
+                else:
+                    result = self._is_finished and (
+                        self._thread_really_finished
+                        or self._is_terminal_dispatch_complete()
+                    )
         elif not self._use_qt_mode:
             python_thread = self._python_thread
-            if python_thread is None:
-                return self._is_finished
+            if python_thread is None or python_thread.ident is None:
+                # 典型场景为 start() 后端模式尚未发布，或 _fail_start() 中
+                # threading.Thread.start() 失败留下未启动线程：不可 join。
+                return self._wait_without_joinable_thread(timeout_ms)
             if python_thread is threading.current_thread():
                 return self._is_finished
-            python_thread.join(None if timeout_ms < 0 else timeout_ms / 1000.0)
+            try:
+                python_thread.join(
+                    None if timeout_ms < 0 else timeout_ms / 1000.0
+                )
+            except RuntimeError:
+                # 线程尚未真正启动时退回事件等待，保持 wait() 不抛 RuntimeError。
+                return self._wait_without_joinable_thread(timeout_ms)
             result = not python_thread.is_alive()
         else:
             thread = self._thread
@@ -1750,16 +1860,20 @@ class QThreadWithReturn(QObject):
                     self.finished_signal.emit()
 
         def run_callbacks():
-            if outcome == "success":
-                for callback, callback_params in callbacks:
-                    self._execute_callback_safely(
-                        callback, value, callback_params, "done_callback"
-                    )
-            elif outcome == "error" and isinstance(value, BaseException):
-                for callback, callback_params in callbacks:
-                    self._execute_failure_callback_safely(
-                        callback, value, callback_params
-                    )
+            self._terminal_dispatch_thread_id = threading.get_ident()
+            try:
+                if outcome == "success":
+                    for callback, callback_params in callbacks:
+                        self._execute_callback_safely(
+                            callback, value, callback_params, "done_callback"
+                        )
+                elif outcome == "error" and isinstance(value, BaseException):
+                    for callback, callback_params in callbacks:
+                        self._execute_failure_callback_safely(
+                            callback, value, callback_params
+                        )
+            finally:
+                self._terminal_dispatch_thread_id = None
 
         if qt_mode:
             if not on_main:
@@ -1785,6 +1899,7 @@ class QThreadWithReturn(QObject):
         else:
             emit_signals()
             run_callbacks()
+            self._mark_terminal_dispatch_complete()
 
         # If the Qt thread already exited before its queued completion signal
         # was delivered, cleanup can now run safely after callbacks are queued.
