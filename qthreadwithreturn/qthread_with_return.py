@@ -782,6 +782,8 @@ class QThreadWithReturn(QObject):
         if cancel_before_start:
             self._store_stopped_state()
             self._dispatch_terminal()
+            # 终态派发完成后调度清理，释放未启动任务仍持有的闭包与参数。
+            self._schedule_cleanup()
             return True
 
         # Pool-managed futures execute on persistent worker threads. A graceful
@@ -792,6 +794,12 @@ class QThreadWithReturn(QObject):
             if force_stop and not self._is_finished:
                 self._store_stopped_state(force_stopped=True)
                 self._dispatch_terminal()
+                # 可调用尚未开始且可能已被移出就绪队列的任务不会走到
+                # _finish_pool_execution()，需在终态派发后主动调度清理；
+                # 已开始的调用仍由 worker 返回后的 _finish_pool_execution()
+                # 清理，避免运行期间清空其 _func/_args。
+                if not self._pool_callable_started:
+                    self._schedule_cleanup()
             return self.cancelled()
 
         # A running Python callable cannot be stopped safely. Record a request,
@@ -860,6 +868,8 @@ class QThreadWithReturn(QObject):
             self._cancel_requested = True
         self._store_stopped_state(force_stopped=False)
         self._dispatch_terminal()
+        # 终态派发完成后调度清理，释放被取消任务仍持有的闭包与参数。
+        self._schedule_cleanup()
         return True
 
     def start(
@@ -2219,7 +2229,11 @@ class QThreadWithReturn(QObject):
             finally:
                 self._cleanup_in_progress = False
                 if completed:
-                    self._cleanup_done = True
+                    # 无论清理是由 _schedule_cleanup() 还是直接调用触发，
+                    # 完成后都标记为已调度，保持两个标志状态一致。
+                    with self._cleanup_state_lock:
+                        self._cleanup_done = True
+                        self._cleanup_scheduled = True
         except BaseException:
             cleanup_failed = True
             raise
