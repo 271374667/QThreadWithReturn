@@ -1383,23 +1383,30 @@ class QThreadWithReturn(QObject):
                     app is not None
                     and threading.current_thread() == threading.main_thread()
                 )
-                deadline = (
-                    None if timeout_ms < 0
-                    else time.monotonic() + timeout_ms / 1000.0
-                )
                 event = self._ensure_completion_event()
-                while not self._is_finished:
-                    if deadline is None:
-                        slice_seconds = 0.005
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
+                if not on_main:
+                    # 非 Qt 主线程无需泵事件，直接阻塞等待完成事件。
+                    wait_timeout = (
+                        None if timeout_ms < 0 else timeout_ms / 1000.0
+                    )
+                    event.wait(wait_timeout)
+                else:
+                    deadline = (
+                        None if timeout_ms < 0
+                        else time.monotonic() + timeout_ms / 1000.0
+                    )
+                    while not self._is_finished:
+                        if deadline is None:
+                            slice_seconds = 0.005
+                        else:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            slice_seconds = min(0.005, remaining)
+                        if event.wait(slice_seconds):
                             break
-                        slice_seconds = min(0.005, remaining)
-                    if event.wait(slice_seconds):
-                        break
-                    if on_main and app is not None:
-                        app.processEvents()
+                        if app is not None:
+                            app.processEvents()
                 result = self._is_finished or self._thread_really_finished
         elif not self._use_qt_mode:
             python_thread = self._python_thread

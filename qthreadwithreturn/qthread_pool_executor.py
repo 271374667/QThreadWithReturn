@@ -17,7 +17,6 @@ from qthreadwithreturn.qthread_with_return import (
     QThreadWithReturn,
     _CallbackSignatureValidator,
     _dispatch_to_main_thread,
-    _ensure_main_dispatcher,
     _validate_timeout_ms,
 )
 
@@ -424,8 +423,6 @@ class QThreadPoolExecutor:
             future._args = args
             future._kwargs = kwargs
             future._configure_for_pool_execution(use_qt_mode)
-            if use_qt_mode:
-                _ensure_main_dispatcher()
             if self._done_callbacks_executed:
                 # A new submission starts a new work batch.
                 self._done_callbacks_executed = False
