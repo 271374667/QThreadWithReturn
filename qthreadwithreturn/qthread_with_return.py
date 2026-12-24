@@ -1205,8 +1205,13 @@ class QThreadWithReturn(QObject):
         if not self._started:
             return True
 
-        # 如果线程已经完成，直接返回True
-        if self._is_finished or self._thread_really_finished:
+        # 只有真实线程退出后才可直接返回；标准后端在逻辑完成后仍需等待
+        # 终态回调派发结束（由下方 join 保证）。
+        if self._thread_really_finished:
+            return True
+
+        # Qt 模式下用户回调通过主线程事件循环异步派发，逻辑完成即可返回。
+        if self._is_finished and self._use_qt_mode:
             return True
 
         # 如果线程已被取消或强制停止，返回True

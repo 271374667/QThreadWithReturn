@@ -385,6 +385,86 @@ def test_shutdown_cancel_futures_concurrent_submit_publishes_single_terminal():
             assert not worker.is_alive()
 
 
+def test_standard_backend_wait_waits_for_terminal_callbacks():
+    """标准后端 wait() 必须等到 _dispatch_terminal 的用户回调执行完才返回。"""
+    dispatch_entered = threading.Event()
+    release_dispatch = threading.Event()
+    waiter_started = threading.Event()
+    waiter_done = threading.Event()
+    received: list[tuple[BaseException, object]] = []
+    reentrant: dict[str, object] = {}
+    waiter_result: dict[str, object] = {}
+
+    with patch("PySide6.QtWidgets.QApplication.instance", return_value=None):
+        future = QThreadWithReturn(lambda: 1 / 0)
+
+        def on_failure(exc, extra):
+            received.append((exc, extra))
+
+        def on_failure_reentrant(exc):
+            # 回调内部自等待不应自 join 或死锁。
+            reentrant["wait"] = future.wait(1000)
+            try:
+                future.result(0)
+            except ZeroDivisionError as err:
+                reentrant["result_exc"] = err
+
+        future.add_failure_callback(on_failure)
+        future.add_failure_callback(on_failure_reentrant)
+
+        original_dispatch = future._dispatch_terminal
+
+        def gated_dispatch():
+            dispatch_entered.set()
+            if not release_dispatch.wait(5):
+                raise AssertionError("等待放行终态派发超时")
+            return original_dispatch()
+
+        future._dispatch_terminal = gated_dispatch  # type: ignore[method-assign]
+        future.start()
+
+        # 进入终态派发时，逻辑完成标记已置位但回调尚未执行。
+        assert dispatch_entered.wait(5)
+        assert future._is_finished is True
+        assert future._thread_really_finished is False
+        assert received == []
+
+        def wait_in_separate_thread() -> None:
+            waiter_started.set()
+            waiter_result["value"] = future.wait(5000)
+            waiter_result["received_at_return"] = list(received)
+            waiter_result["thread_really_finished"] = future._thread_really_finished
+            waiter_done.set()
+
+        waiter = threading.Thread(target=wait_in_separate_thread)
+        waiter.start()
+        assert waiter_started.wait(5)
+        # 修复前顶部快速路径会让 wait() 在回调前立即返回；修复后必须阻塞等待线程结束。
+        assert waiter_done.wait(0.2) is False
+        assert received == []
+
+        release_dispatch.set()
+        assert waiter_done.wait(5)
+        waiter.join(5)
+        assert not waiter.is_alive()
+
+        assert waiter_result["value"] is True
+        received_at_return = waiter_result["received_at_return"]
+        assert len(received_at_return) == 1
+        assert isinstance(received_at_return[0][0], ZeroDivisionError)
+        assert received_at_return[0][1] is None
+        assert waiter_result["thread_really_finished"] is True
+        assert reentrant["wait"] is True
+        assert isinstance(reentrant["result_exc"], ZeroDivisionError)
+
+
+def test_wait_unstarted_future_returns_true():
+    """未启动的 Future 调用 wait() 保持返回 True 且不改变 done() 的兼容语义。"""
+    future = QThreadWithReturn(lambda: 1)
+    assert future.wait(0) is True
+    assert future.done() is False
+
+
 def test_shutdown_force_stop_during_start_publishes_single_terminal():
     """force_stop 与池任务启动交错时，终态只发布一次且未启动任务不执行。"""
     blocker_started = threading.Event()
