@@ -2,7 +2,7 @@
 
 ## 概述
 
-`QThreadPoolExecutor` 是一个线程池执行器，兼容 Python 标准库的 `concurrent.futures` API，提供了：
+`QThreadPoolExecutor` 是一个线程池执行器，提供与 Python 标准库 `concurrent.futures` 相近的 API 风格（回调参数、超时单位等遵循本库约定），提供了：
 - 线程池管理，避免频繁创建销毁线程
 - 批量任务处理
 - Future 对象支持
@@ -495,7 +495,7 @@ if __name__ == "__main__":
 
 ### 主要特性
 - **线程池管理**：避免频繁创建销毁线程的开销
-- **兼容性**：与 Python 标准库 `concurrent.futures` API 兼容
+- **兼容性**：与 Python 标准库 `concurrent.futures` API 风格相近
 - **批量处理**：支持同时处理多个任务
 - **资源管理**：支持手动和自动（上下文管理器）资源管理
 - **Future 对象**：提供异步任务的结果获取机制

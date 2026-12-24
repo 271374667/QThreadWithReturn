@@ -109,26 +109,29 @@ thread = QThreadWithReturn(
 ### start()
 
 ```python
-def start(self, timeout_ms: float = -1) -> None
+def start(self, timeout_ms: float = -1, *, terminate_on_timeout: bool = False) -> None
 ```
 
 启动线程执行任务。
 
 #### 参数
 
-| 参数         | 类型    | 默认值 | 描述                                                         |
-| ------------ | ------- | ------ | ------------------------------------------------------------ |
-| `timeout_ms` | `float` | `-1`   | 超时时间（毫秒）。`<0` 表示无超时，`0` 表示以约 1ms 最小延迟立即触发 |
+| 参数                   | 类型    | 默认值  | 描述                                                                 |
+| ---------------------- | ------- | ------- | -------------------------------------------------------------------- |
+| `timeout_ms`           | `float` | `-1`    | 超时时间（毫秒）。`<0` 表示无超时，`0` 表示以约 1ms 最小延迟立即触发 |
+| `terminate_on_timeout` | `bool`  | `False` | 仅 Qt 后端有效。默认 `False` 为协作式超时（不调用 `QThread.terminate()`）；显式设为 `True` 才启用危险的 `terminate()` 最后手段 |
 
 #### 异常
 
 - `RuntimeError`：如果线程已在运行
-- `TypeError`：如果 `timeout_ms` 不是数字类型
+- `TypeError`：如果 `timeout_ms` 不是数字类型，或 `terminate_on_timeout` 不是 `bool`
 - `ValueError`：如果 `timeout_ms` 不是有限数值
 
 #### 说明
 
-Qt 后端超时后会请求中断，必要时以 `QThread.terminate()` 作为最后手段（等待期间保持事件循环响应）。标准 Python 后端无法安全终止线程：超时请求会先被记录，待可调用返回后由 worker 发布 `TimeoutError`，期间 Future 不会被提前标记完成。
+**默认（`terminate_on_timeout=False`）是协作式超时**：Qt 后端只调用 `requestInterruption()` 请求中断并短暂等待（等待期间保持事件循环响应），不会调用 `QThread.terminate()`；若可调用未在宽限期内返回，Future 保持非终态，待可调用自然返回后由 worker 发布 `TimeoutError`。标准 Python 后端无法安全终止线程：超时请求会先被记录，待可调用返回后由 worker 发布 `TimeoutError`，期间 Future 不会被提前标记完成。
+
+**只有显式 `terminate_on_timeout=True`** 时，Qt 后端才会在请求中断并等待后，以 `QThread.terminate()` 作为最后手段强制结束线程（强杀前发出 `RuntimeWarning`；若强杀后线程仍未退出，Future 保持非终态）。`QThread.terminate()` 是危险操作，可能导致资源泄漏、锁未释放或 CPython/Qt 状态不一致，请仅在确需强制终止且可接受这些风险时使用。
 
 #### 示例
 
@@ -151,7 +154,7 @@ thread.start(timeout_ms=1)
 def result(self, timeout_ms: float = -1) -> Any
 ```
 
-获取任务执行结果。阻塞直到任务完成，如果在主线程调用，会导致界面冻结。
+获取任务执行结果。阻塞直到任务完成；在 Qt 主线程调用时会分片等待并持续处理事件循环，避免界面冻结。
 
 #### 参数
 
@@ -169,6 +172,7 @@ def result(self, timeout_ms: float = -1) -> Any
 - `TimeoutError`：如果超时
 - `Exception`：任务执行时抛出的异常
 - `TypeError`：如果 `timeout_ms` 不是数字类型
+- `ValueError`：如果 `timeout_ms` 不是有限数值
 
 #### 示例
 
@@ -213,6 +217,7 @@ def exception(self, timeout_ms: float = -1) -> Optional[BaseException]
 - `CancelledError`：如果任务被取消
 - `TimeoutError`：如果超时
 - `TypeError`：如果 `timeout_ms` 不是数字类型
+- `ValueError`：如果 `timeout_ms` 不是有限数值
 
 #### 示例
 
@@ -253,10 +258,10 @@ def cancel(self, force_stop: bool = False) -> bool
 
 #### 说明
 
-- 优雅取消需要线程内部检查 `QThread.isInterruptionRequested()`
-- 强制终止可能导致资源泄漏，请谨慎使用
+- **优雅取消（`force_stop=False`）**：标记停止请求并设置 worker 停止标志；Qt 模式还会调用 `QThread.requestInterruption()`。长时间运行的可调用可通过 `QThread.currentThread().isInterruptionRequested()` 检查中断请求以尽早退出；可调用返回后发布取消终态。
+- **强制终止（`force_stop=True`）**：Qt 模式下先请求中断并短暂等待（等待期间继续处理事件循环），仍未停止时调用 `thread.quit()` 等待，仍无法停止时调用 `QThread.terminate()` **强制结束线程**并发出 `RuntimeWarning`。`terminate()` 是危险的强杀操作，可能导致资源泄漏、锁未释放或进程状态不一致，仅在紧急情况下使用；若强杀后线程仍未退出，Future 保持非终态。
+- 标准 Python 模式无法强杀线程，取消会在可调用返回后发布；线程池托管任务共享 worker 不会被强杀，`force_stop=True` 会立即发布取消终态，底层可调用可能仍在运行。
 - 如果任务在线程退出前已经正常完成，`cancel(force_stop=True)` 返回 `False` 并保留成功结果，不会将成功任务标记为已取消
-- Qt 模式强制停止等待期间会继续处理事件循环；标准 Python 模式无法强杀线程，取消会在可调用返回后发布
 
 #### 示例
 
@@ -311,10 +316,19 @@ def wait(self, timeout_ms: float = -1, force_stop: bool = False) -> bool
 #### 返回值
 
 - `bool`：如果任务在超时前完成返回 `True`，否则返回 `False`
+- 为保持向后兼容，尚未启动的 Future 会立即返回 `True`（此时 `done()` 仍为 `False`）
 
 #### 异常
 
 - `TypeError`：如果 `timeout_ms` 不是数字类型
+- `ValueError`：如果 `timeout_ms` 不是有限数值
+
+#### 说明
+
+- `timeout_ms` 单位为毫秒：`<0` 无限等待，`0` 立即检查。
+- 标准后端与线程池非 Qt 后端在返回前会等待终态回调派发完成；Qt 后端的用户回调经主线程事件循环异步派发，`wait()` 在逻辑完成时即可返回，不保证回调已经执行（Qt 主线程等待期间会持续处理事件）。
+- 在任务自身终态回调或池 worker 内重入 `wait()` 时不会自锁，按当前已发布的完成状态返回。
+- `force_stop=True` 时若等待超时，会调用 `cancel(force_stop=True)` 尝试强制终止线程（危险操作，详见 `cancel()` 说明）。
 
 #### 示例
 
@@ -328,11 +342,11 @@ if thread.wait(5000):
 else:
     print("任务仍在运行")
 
-# 强制停止模式
+# 超时后强制停止模式（危险：Qt 模式可能触发 QThread.terminate()）
 if thread.wait(5000, force_stop=True):
-    print("任务完成")
+    print("任务已完成或已强制停止")
 else:
-    print("任务被强制停止")
+    print("任务仍在运行")
 ```
 
 ### running()

@@ -148,13 +148,13 @@ def shutdown(
 
 | 参数             | 类型   | 默认值  | 描述                                              |
 | ---------------- | ------ | ------- | ------------------------------------------------- |
-| `wait`           | `bool` | `False` | 如果为 `True`，阻塞直到任务完成（会发出警告）     |
-| `cancel_futures` | `bool` | `False` | 如果为 `True`，取消所有待处理的任务               |
-| `force_stop`     | `bool` | `False` | 尝试停止所有已启动任务；不保证正在运行的 Python 调用立即停止 |
+| `wait`           | `bool` | `False` | 如果为 `True`，阻塞直到所有已提交任务完成（会发出警告）；`force_stop=True` 时 `wait` 会被忽略并立即返回 |
+| `cancel_futures` | `bool` | `False` | 如果为 `True`，取消所有尚未开始执行的任务（pending/ready） |
+| `force_stop`     | `bool` | `False` | 强制停止（本库扩展）：立即对活跃任务发布取消终态并取消待处理任务；线程池共享 worker 不会被 `QThread.terminate()` 强杀，底层 Python 调用可能仍在运行 |
 
 #### 优先级说明
 
-1. `force_stop=True`：尝试停止活跃任务，并取消待处理任务
+1. `force_stop=True`：立即对所有活跃任务发布取消终态并取消待处理任务；共享 worker 不会被强杀，`wait=True` 被忽略；底层可调用可能仍在运行
 2. `cancel_futures=True`：取消待处理任务，活跃任务继续完成
 3. `wait=True`：阻塞直到所有任务完成（会发出警告）
 
@@ -162,7 +162,8 @@ def shutdown(
 
 - `shutdown` 后不能再提交新任务
 - 设置 `max_pending_tasks` 后，排队数达到上限时 `submit()` 会抛出 `RuntimeError`
-- `force_stop=True` 不会在线程真实退出前标记任务完成
+- `force_stop=True` 会立即发布取消终态，但不保证正在运行的 Python 调用停止；不会对共享 worker 调用 `QThread.terminate()`，如需确认底层执行真正停止，请轮询 Future 的 `is_stopped()`
+- `wait=True` 在 `force_stop=True` 下被忽略（仅发出警告）；在池 worker 线程内部调用 `shutdown(wait=True)` 且仍有排队/执行中的工作时会立即抛出 `RuntimeError`，避免自锁
 - `wait=True` 会发出警告，因为可能导致 UI 无响应
 - 池级别完成回调会在所有任务完成后自动触发
 

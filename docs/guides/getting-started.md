@@ -150,6 +150,8 @@ except TimeoutError:
     print("任务超时")
 ```
 
+默认超时为协作式：Qt 后端只请求中断，待可调用返回后发布 `TimeoutError`，不会调用 `QThread.terminate()`。确需强制终止时可显式传入 `terminate_on_timeout=True`；这是危险操作，可能导致资源泄漏或进程状态不一致，仅在紧急情况使用。
+
 ### 4. 任务取消
 
 ```python
@@ -162,6 +164,7 @@ if success:
     print("任务已取消")
 
 # 强制终止（紧急情况）
+# Qt 模式下若请求中断/退出仍无法停止，会调用 QThread.terminate() 强杀并发出 RuntimeWarning
 success = thread.cancel(force_stop=True)
 if success:
     print("任务已强制终止")

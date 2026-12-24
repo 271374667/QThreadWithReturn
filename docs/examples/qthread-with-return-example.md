@@ -290,7 +290,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import Signal, QObject
+from PySide6.QtCore import Signal, QObject, QThread
 from qthreadwithreturn import QThreadWithReturn
 
 
@@ -370,8 +370,8 @@ class LongRunningTaskExample(QMainWindow):
         results = []
 
         for step in range(1, total_steps + 1):
-            # 检查任务是否被取消
-            if hasattr(self._thread, "_is_cancelled") and self._thread._is_cancelled:
+            # 检查任务是否被取消（Qt 模式下 cancel() 会请求中断）
+            if QThread.currentThread().isInterruptionRequested():
                 print("任务被取消")
                 raise Exception("任务被用户取消")
 
