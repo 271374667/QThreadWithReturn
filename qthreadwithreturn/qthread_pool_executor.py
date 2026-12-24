@@ -6,9 +6,10 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from collections import deque
 from concurrent.futures import CancelledError, TimeoutError
-from typing import Callable, Optional, Iterable, Iterator, Set, Tuple
+from typing import Any, Callable, Optional, Iterable, Iterator, Set, Tuple
 
 from PySide6.QtCore import QThread, QTimer
 from PySide6.QtWidgets import QApplication
@@ -19,6 +20,154 @@ from qthreadwithreturn.qthread_with_return import (
     _ensure_main_dispatcher,
     _validate_timeout_ms,
 )
+
+
+class _PoolSharedState:
+    """线程池 worker 与池对象之间的共享调度状态。
+
+    该对象不持有池的强引用，只保存池的弱引用，因此空闲 worker 不会阻止
+    局部线程池被垃圾回收。池对象被回收时，weakref 回调设置停止标志并唤醒
+    等待中的 worker，使其尽快退出。
+    """
+
+    def __init__(
+            self,
+            pool: "QThreadPoolExecutor",
+            max_workers: int,
+            initializer: Optional[Callable],
+            initargs: Tuple,
+    ) -> None:
+        """初始化共享调度状态并注册池回收回调。
+
+        Args:
+            pool: 共享状态所属的线程池对象。
+            max_workers: 最大工作线程数。
+            initializer: 每个 worker 启动时调用的初始化函数。
+            initargs: 传递给初始化函数的位置参数元组。
+        """
+        self.lock: Any = threading.RLock()
+        self.condition: threading.Condition = threading.Condition(self.lock)
+        self.pending_tasks: deque[QThreadWithReturn] = deque()
+        self.ready_tasks: deque[QThreadWithReturn] = deque()
+        self.active_futures: Set[QThreadWithReturn] = set()
+        self.running_workers: int = 0
+        self.busy_workers: int = 0
+        self.shutdown: bool = False
+        self.stop_scheduling: bool = False
+        self.pool_collected: bool = False
+        self.max_workers: int = max_workers
+        self.initializer: Optional[Callable] = initializer
+        self.initargs: Tuple = initargs
+        self.worker_threads: list[threading.Thread] = []
+        self.worker_local: threading.local = threading.local()
+        self.pool_ref: "weakref.ref[QThreadPoolExecutor]" = weakref.ref(
+            pool, self._on_pool_collected
+        )
+
+    def _on_pool_collected(
+            self, _ref: "weakref.ref[QThreadPoolExecutor]"
+    ) -> None:
+        """池对象被回收时停止空闲 worker 并将其唤醒。
+
+        Args:
+            _ref: 指向已被回收池对象的弱引用。
+        """
+        with self.condition:
+            self.pool_collected = True
+            self.condition.notify_all()
+
+    def should_worker_exit(self) -> bool:
+        """判断 worker 是否应立即退出（调用方需持有共享锁）。
+
+        Returns:
+            bool: 池已停止调度或已被回收时返回 ``True``。
+        """
+        return self.stop_scheduling or self.pool_collected
+
+    @staticmethod
+    def worker_entry(shared: "_PoolSharedState", thread_name: str) -> None:
+        """持久 worker 线程入口：只持有共享状态与池的弱引用。
+
+        Args:
+            shared: 独立于池生命周期的共享调度状态。
+            thread_name: 线程名称，用于日志与 Qt 对象名。
+        """
+        if QApplication.instance() is not None:
+            with contextlib.suppress(Exception):
+                QThread.currentThread().setObjectName(thread_name)
+
+        initializer_error: Optional[BaseException] = None
+        if shared.initializer is not None:
+            try:
+                shared.initializer(*shared.initargs)
+            except BaseException as exc:
+                initializer_error = exc
+
+        while True:
+            future: Optional[QThreadWithReturn] = None
+            with shared.condition:
+                while True:
+                    if shared.should_worker_exit():
+                        return
+                    if shared.ready_tasks:
+                        future = shared.ready_tasks.popleft()
+                        shared.busy_workers += 1
+                        break
+                    if shared.shutdown and not shared.pending_tasks:
+                        return
+                    pool = shared.pool_ref()
+                    if pool is None:
+                        return
+                    if (
+                            shared.pending_tasks
+                            and shared.running_workers < shared.max_workers
+                    ):
+                        # 仅在调度瞬间短暂持有池的强引用，进入空闲等待前释放，
+                        # 避免空闲 worker 阻止局部池被回收。
+                        pool._fill_ready_locked()
+                        pool._ensure_workers_locked()
+                    pool = None
+                    # 释放临时强引用后必须重新检查退出与就绪条件：若这次释放
+                    # 是最后一个强引用，weakref 回调会在本线程重入设置
+                    # pool_collected 并 notify_all，但此时尚无等待者，直接 wait
+                    # 会永久丢失唤醒。
+                    if shared.should_worker_exit():
+                        return
+                    if shared.ready_tasks:
+                        continue
+                    if shared.shutdown and not shared.pending_tasks:
+                        return
+                    shared.condition.wait()
+            if future is None:
+                continue
+            available = False
+
+            def mark_worker_available() -> None:
+                nonlocal available
+                if available:
+                    return
+                available = True
+                with shared.condition:
+                    shared.busy_workers -= 1
+                    shared.condition.notify_all()
+
+            future._pool_on_callable_returned = mark_worker_available
+            shared.worker_local.future = future
+            try:
+                if initializer_error is not None:
+                    future._publish_pool_initializer_error(initializer_error)
+                else:
+                    future._execute_pool_task()
+            except BaseException as exc:
+                if not future._is_finished:
+                    with contextlib.suppress(BaseException):
+                        future._on_error(exc)
+            finally:
+                future._pool_on_callable_returned = None
+                mark_worker_available()
+                with contextlib.suppress(BaseException):
+                    future._finish_pool_execution()
+                shared.worker_local.future = None
 
 
 class QThreadPoolExecutor:
@@ -107,25 +256,15 @@ class QThreadPoolExecutor:
         self._initializer = initializer
         self._initargs = initargs
         self._max_pending_tasks = max_pending_tasks
-        self._shutdown = False
-        # All scheduling state is protected by one re-entrant lock. Keeping the
-        # legacy attribute names as aliases avoids two-lock ordering races and
-        # preserves compatibility for diagnostics/tests.
-        self._pool_lock = threading.RLock()
-        self._pool_condition = threading.Condition(self._pool_lock)
-        self._shutdown_lock = self._pool_lock
-        self._counter_lock = self._pool_lock
-        self._active_futures: Set[QThreadWithReturn] = set()
-        self._pending_tasks = deque()
-        self._ready_tasks = deque()
-        self._running_workers: int = 0
-        self._busy_workers: int = 0
+        # 调度状态集中在独立于池生命周期的共享对象中：worker 只持有该对象与
+        # 池的弱引用，避免空闲 worker 阻止局部线程池被回收。池保留旧的属性名
+        # （见下方 property 别名），保证既有诊断与测试读取方式不变。
+        self._shared = _PoolSharedState(
+            self, self._max_workers, initializer, initargs
+        )
         self._thread_counter = 0
-        self._worker_threads: list[threading.Thread] = []
         self._worker_counter = 0
-        self._worker_local = threading.local()
         self._waiting_for_shutdown = False  # Track if shutdown(wait=True) is in progress
-        self._stop_scheduling = False
 
         # Callback management
         self._done_callbacks: list[Callable] = []
@@ -138,6 +277,87 @@ class QThreadPoolExecutor:
         # This prevents premature GC when pool is a local variable (e.g., in GUI event handlers)
         # The reference is released after all work completes and done callbacks execute
         self._self_reference: Optional["QThreadPoolExecutor"] = None
+
+    @property
+    def _pool_lock(self) -> Any:
+        """兼容别名：指向共享调度状态的可重入锁。"""
+        return self._shared.lock
+
+    @property
+    def _pool_condition(self) -> threading.Condition:
+        """兼容别名：基于共享调度锁的条件变量。"""
+        return self._shared.condition
+
+    @property
+    def _shutdown_lock(self) -> Any:
+        """兼容别名：与 ``_pool_lock`` 相同的调度锁。"""
+        return self._shared.lock
+
+    @property
+    def _counter_lock(self) -> Any:
+        """兼容别名：与 ``_pool_lock`` 相同的调度锁。"""
+        return self._shared.lock
+
+    @property
+    def _active_futures(self) -> Set[QThreadWithReturn]:
+        """兼容别名：当前已认领任务的 Future 集合。"""
+        return self._shared.active_futures
+
+    @property
+    def _pending_tasks(self) -> deque[QThreadWithReturn]:
+        """兼容别名：尚未被认领的待处理任务队列。"""
+        return self._shared.pending_tasks
+
+    @property
+    def _ready_tasks(self) -> deque[QThreadWithReturn]:
+        """兼容别名：已认领并等待 worker 执行的任务队列。"""
+        return self._shared.ready_tasks
+
+    @property
+    def _running_workers(self) -> int:
+        """兼容别名：已认领但尚未完成的任务数。"""
+        return self._shared.running_workers
+
+    @_running_workers.setter
+    def _running_workers(self, value: int) -> None:
+        self._shared.running_workers = value
+
+    @property
+    def _busy_workers(self) -> int:
+        """兼容别名：正在执行可调用对象的 worker 数。"""
+        return self._shared.busy_workers
+
+    @_busy_workers.setter
+    def _busy_workers(self, value: int) -> None:
+        self._shared.busy_workers = value
+
+    @property
+    def _worker_threads(self) -> list[threading.Thread]:
+        """兼容别名：已创建的持久 worker 线程列表。"""
+        return self._shared.worker_threads
+
+    @property
+    def _worker_local(self) -> threading.local:
+        """兼容别名：worker 线程本地存储。"""
+        return self._shared.worker_local
+
+    @property
+    def _shutdown(self) -> bool:
+        """兼容别名：池是否已进入关闭状态。"""
+        return self._shared.shutdown
+
+    @_shutdown.setter
+    def _shutdown(self, value: bool) -> None:
+        self._shared.shutdown = value
+
+    @property
+    def _stop_scheduling(self) -> bool:
+        """兼容别名：是否已停止继续调度任务。"""
+        return self._shared.stop_scheduling
+
+    @_stop_scheduling.setter
+    def _stop_scheduling(self, value: bool) -> None:
+        self._shared.stop_scheduling = value
 
     def __enter__(self):
         """不建议使用with上下文，会导致阻塞UI界面"""
@@ -224,8 +444,8 @@ class QThreadPoolExecutor:
         else:
             thread_name = f"QThreadPoolExecutor-Worker-{worker_id}"
         worker = threading.Thread(
-            target=self._worker_loop,
-            args=(thread_name,),
+            target=_PoolSharedState.worker_entry,
+            args=(self._shared, thread_name),
             name=thread_name,
             daemon=True,
         )
@@ -259,72 +479,6 @@ class QThreadPoolExecutor:
                 continue
             if not self._claim_future_locked(future):
                 continue
-
-    def _worker_loop(self, thread_name: str) -> None:
-        """Persistent worker loop: runs initializer once, then reuses thread."""
-        if QApplication.instance() is not None:
-            with contextlib.suppress(Exception):
-                QThread.currentThread().setObjectName(thread_name)
-
-        initializer_error: Optional[BaseException] = None
-        if self._initializer is not None:
-            try:
-                self._initializer(*self._initargs)
-            except BaseException as exc:
-                initializer_error = exc
-
-        while True:
-            future: Optional[QThreadWithReturn] = None
-            with self._pool_condition:
-                while True:
-                    if self._stop_scheduling:
-                        return
-                    if self._ready_tasks:
-                        future = self._ready_tasks.popleft()
-                        self._busy_workers += 1
-                        break
-                    if self._shutdown and not self._pending_tasks:
-                        return
-                    if (
-                            self._pending_tasks
-                            and self._running_workers < self._max_workers
-                    ):
-                        self._fill_ready_locked()
-                        self._ensure_workers_locked()
-                        if self._ready_tasks:
-                            continue
-                    self._pool_condition.wait()
-
-            if future is None:
-                continue
-            available = False
-
-            def mark_worker_available() -> None:
-                nonlocal available
-                if available:
-                    return
-                available = True
-                with self._pool_condition:
-                    self._busy_workers -= 1
-                    self._pool_condition.notify_all()
-
-            future._pool_on_callable_returned = mark_worker_available
-            self._worker_local.future = future
-            try:
-                if initializer_error is not None:
-                    future._publish_pool_initializer_error(initializer_error)
-                else:
-                    future._execute_pool_task()
-            except BaseException as exc:
-                if not future._is_finished:
-                    with contextlib.suppress(BaseException):
-                        future._on_error(exc)
-            finally:
-                future._pool_on_callable_returned = None
-                mark_worker_available()
-                with contextlib.suppress(BaseException):
-                    future._finish_pool_execution()
-                self._worker_local.future = None
 
     def _claim_future_locked(self, future: QThreadWithReturn) -> bool:
         """Claim a pending future for scheduling and register accounting."""
@@ -687,8 +841,8 @@ class QThreadPoolExecutor:
             if not _dispatch_to_main_thread(release_later):
                 self._release_self_reference()
         else:
-            # Non-Qt mode: Callbacks already executed, release immediately
-            self._self_reference = None
+            # 非 Qt 模式：回调已同步执行，仅在无新批次与残留工作时释放自引用
+            self._release_self_reference()
 
     def _release_self_reference(self) -> None:
         """Release pool self-reference after callbacks have executed."""
