@@ -209,6 +209,8 @@ _QT_CLEANUP_QUEUE: list = []
 _QT_CLEANUP_LOCK = threading.Lock()
 _QT_CLEANUP_SCHEDULED: bool = False
 _QT_CLEANUP_APP_ID: Optional[int] = None
+# 清理失败/锁竞争时的最大重试次数，避免异常情况下无限重试形成风暴。
+_MAX_CLEANUP_RETRIES: int = 3
 
 
 def _on_app_about_to_quit() -> None:
@@ -394,7 +396,7 @@ class QThreadWithReturn(QObject):
         # A QObject must never continue in a half-initialized state. If Qt
         # initialization fails, propagate the error to the caller immediately.
         super().__init__()
-        self._func: Callable = func
+        self._func: Optional[Callable] = func
         self._args: tuple = args
         self._kwargs: dict = kwargs
         self._initializer: Optional[Callable] = initializer
@@ -454,11 +456,16 @@ class QThreadWithReturn(QObject):
 
         # 信号连接状态跟踪
         self._signals_connected: bool = False
+        # 保存本库建立的连接对象，清理时只断开自己建立的连接，
+        # 避免无参 disconnect() 误删 thread.finished -> worker.deleteLater。
+        self._thread_started_connection: Optional[Any] = None
+        self._thread_finished_connection: Optional[Any] = None
 
         # SECURITY FIX: Cleanup re-entry protection
         self._cleanup_in_progress: bool = False
         self._cleanup_scheduled: bool = False
         self._cleanup_done: bool = False
+        self._cleanup_retry_count: int = 0
         self._cleanup_lock: threading.Lock = threading.Lock()
         self._cleanup_state_lock: threading.Lock = threading.Lock()
         self._cancel_lock: threading.Lock = threading.Lock()
@@ -796,7 +803,7 @@ class QThreadWithReturn(QObject):
                 worker.moveToThread(thread)
                 # 有Qt应用，使用正常的信号连接
 
-                thread.started.connect(
+                self._thread_started_connection = thread.started.connect(
                     worker._run, Qt.ConnectionType.QueuedConnection
                 )
                 worker._finished_signal.connect(
@@ -808,7 +815,7 @@ class QThreadWithReturn(QObject):
                 worker._stopped_signal.connect(
                     self._on_stopped, Qt.ConnectionType.QueuedConnection
                 )
-                thread.finished.connect(
+                self._thread_finished_connection = thread.finished.connect(
                     self._on_thread_finished, Qt.ConnectionType.QueuedConnection
                 )
                 self._signals_connected = True  # 标记信号已连接
@@ -849,6 +856,9 @@ class QThreadWithReturn(QObject):
                 self._python_thread.start()
         except BaseException as exc:
             self._fail_start(exc)
+            # 失败异常会连同 traceback 被 Future 保存，清空栈帧中的 worker
+            # 局部引用，避免 traceback 长期持有 worker 对象与大参数。
+            worker = None
             raise
 
     def _configure_for_pool_execution(self, use_qt_mode: bool) -> None:
@@ -1671,7 +1681,18 @@ class QThreadWithReturn(QObject):
             self._perform_delayed_cleanup()
 
     def _schedule_cleanup_retry(self) -> None:
-        """Retry cleanup after unexpected lock contention."""
+        """在锁竞争或清理异常后安排有限次数的重试。"""
+        with self._cleanup_state_lock:
+            if self._cleanup_done:
+                return
+            if self._cleanup_retry_count >= _MAX_CLEANUP_RETRIES:
+                print(
+                    "Warning: Cleanup retry limit reached; giving up.",
+                    file=sys.stderr,
+                )
+                return
+            self._cleanup_retry_count += 1
+
         def retry() -> None:
             self._schedule_cleanup()
 
@@ -1900,19 +1921,34 @@ class QThreadWithReturn(QObject):
             return
 
         completed = False
+        cleanup_failed = False
         try:
             # Re-entry/completion guard: cleanup is idempotent.
             if self._cleanup_done or self._cleanup_in_progress:
                 return
             self._cleanup_in_progress = True
             try:
-                # Snapshot and detach references first so concurrent readers never
-                # observe a half-cleared object graph.
+                # 先快照 worker/thread，但暂不从父对象摘除；若后续步骤抛
+                # 异常，重试仍可拿到它们完成剩余的断开与删除步骤。
                 worker = getattr(self, "_worker", None)
                 thread = getattr(self, "_thread", None)
-                self._worker = None
-                self._thread = None
-                self._python_thread = None
+
+                # 终态之后尽早释放父对象持有的任务闭包、参数与初始化器引用，
+                # 避免大对象一直跟随着 Future 存活。
+                self._func = None
+                self._args = ()
+                self._kwargs = {}
+                self._initializer = None
+                self._initargs = ()
+                if worker is not None:
+                    # 即使 worker 的 C++ 对象已销毁或删除被抑制，也要清空其
+                    # 任务引用，避免大参数/闭包残留。
+                    with contextlib.suppress(BaseException):
+                        worker._func = None
+                        worker._args = ()
+                        worker._kwargs = {}
+                        worker._initializer = None
+                        worker._initargs = ()
 
                 # 1. 清理超时定时器
                 self._cleanup_timeout_timer()
@@ -1951,15 +1987,33 @@ class QThreadWithReturn(QObject):
                         if hasattr(worker, callback_name):
                             setattr(worker, callback_name, None)
 
-                # 4. 断开 thread 信号
+                # 4. 只断开本库自己建立的 started/finished 连接，避免无参
+                # disconnect() 误删用户或其他连接。注意：对真实且已结束/运行中
+                # 的 QThread，主线程此时调用 QObject.disconnect 会与工作线程正在
+                # 发射 finished 的 Qt 锁/GIL 形成间歇死锁；这些连接会随
+                # worker/thread 对象销毁由 Qt 自动断开，因此只在从未启动（不可能
+                # 并发发射信号）或非 QThread 替身对象上显式断开。
                 if thread is not None and self._signals_connected:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        for signal_name in ("started", "finished"):
-                            signal = getattr(thread, signal_name, None)
-                            if signal is not None:
+                    can_disconnect_safely = True
+                    if isinstance(thread, QThread):
+                        try:
+                            can_disconnect_safely = (
+                                    not thread.isRunning()
+                                    and not thread.isFinished()
+                            )
+                        except (RuntimeError, AttributeError):
+                            can_disconnect_safely = False
+                    if can_disconnect_safely:
+                        for connection in (
+                                self._thread_started_connection,
+                                self._thread_finished_connection,
+                        ):
+                            if connection is not None:
                                 with contextlib.suppress(RuntimeError, TypeError):
-                                    signal.disconnect()
+                                    QObject.disconnect(connection)
+                    self._thread_started_connection = None
+                    self._thread_finished_connection = None
+                    self._signals_connected = False
 
                 # 5. 延迟清理 Qt 对象（仅 Qt 后端拥有这些对象的生命周期）
                 # A QApplication may exist while this Future intentionally uses the
@@ -1967,10 +2021,39 @@ class QThreadWithReturn(QObject):
                 # Only Qt-owned objects may be deferred with deleteLater().
                 has_qt_app = QApplication.instance() is not None and self._use_qt_mode
                 if has_qt_app:
-                    if worker is not None:
+                    # 只有非 QThread 替身/不可探测对象沿用旧的 deleteLater 契约；
+                    # 真实的 QThread 亲和 worker（已结束、被 terminate 或从未启动）
+                    # 不在这里盲目 deleteLater：主线程事后投递的 DeferredDelete
+                    # 永远不会被已退出的线程事件循环处理（F1 泄漏）；而在工作线程
+                    # 内处理 Python QObject 的延迟销毁又会与主线程抢 GIL，导致
+                    # moveToThread()/wait() 间歇死锁。由父对象释放引用让 Python
+                    # 包装对象安全析构并释放 C++ 对象即可。
+                    skip_worker_delete_later = False
+                    if thread is not None and isinstance(thread, QThread):
+                        try:
+                            thread_running = thread.isRunning()
+                            thread_finished = thread.isFinished()
+                        except (RuntimeError, AttributeError):
+                            thread_running = False
+                            thread_finished = False
+                        if not thread_running:
+                            run_completed = bool(
+                                getattr(worker, "_run_completed", False)
+                            )
+                            # 正常完成（run_completed=True）或从未启动：跳过
+                            # deleteLater，由引用释放回收；被 terminate 的线程
+                            # 未跑完 _run，保留 deleteLater 将所有权交给 Qt，
+                            # 避免解释器退出时跨线程析构已终止线程的 QObject。
+                            skip_worker_delete_later = (
+                                run_completed or not thread_finished
+                            )
+                    if worker is not None and not skip_worker_delete_later:
                         with contextlib.suppress(RuntimeError, AttributeError):
                             worker.deleteLater()
-                    if thread is not None:
+                    if thread is not None and not (
+                            isinstance(thread, QThread)
+                            and _qthread_is_running(thread)
+                    ):
                         with contextlib.suppress(RuntimeError, AttributeError):
                             thread.deleteLater()
 
@@ -1980,20 +2063,29 @@ class QThreadWithReturn(QObject):
                         self._done_callbacks.clear()
                         self._failure_callbacks.clear()
 
+                # 所有清理步骤成功后再摘除父对象引用；若中途失败，重试仍能
+                # 拿到 worker/thread 完成剩余断开、回调清理与延迟删除步骤。
+                self._worker = None
+                self._thread = None
+                self._python_thread = None
                 completed = True
             finally:
                 self._cleanup_in_progress = False
                 if completed:
                     self._cleanup_done = True
         except BaseException:
-            with contextlib.suppress(Exception):
-                with self._cleanup_state_lock:
-                    self._cleanup_scheduled = False
+            cleanup_failed = True
             raise
         finally:
-            # Always release cleanup lock
+            # 先释放清理锁，再安排重试，避免重试回调在持锁时重入清理。
             with contextlib.suppress(Exception):
                 self._cleanup_lock.release()
+            if cleanup_failed:
+                with contextlib.suppress(Exception):
+                    with self._cleanup_state_lock:
+                        if not self._cleanup_done:
+                            self._cleanup_scheduled = False
+                self._schedule_cleanup_retry()
 
     class _Worker(QObject):
         """内部工作类"""
@@ -2019,6 +2111,7 @@ class QThreadWithReturn(QObject):
             self._initializer = initializer
             self._initargs = initargs
             self._should_stop = False
+            self._run_completed: bool = False
             self._thread_name = thread_name
             self._use_qt_signals: bool = False
             self._parent_result_callback: Optional[Callable] = None
@@ -2072,10 +2165,20 @@ class QThreadWithReturn(QObject):
                 else:
                     self._direct_error_callback(e)
             finally:
-                if use_signals:
-                    # Quit from the actual worker thread; do not depend on a
-                    # queued main-thread slot to stop the QThread event loop.
-                    QThread.currentThread().quit()
+                try:
+                    if use_signals:
+                        # Quit from the actual worker thread; do not depend on a
+                        # queued main-thread slot to stop the QThread event loop.
+                        QThread.currentThread().quit()
+                finally:
+                    # 结果/错误/停止信号已发出后立即清空任务引用，让闭包与
+                    # 大参数尽早释放；即使 worker 因强杀未能销毁也不再持有负载。
+                    self._func = None
+                    self._args = ()
+                    self._kwargs = {}
+                    self._initializer = None
+                    self._initargs = ()
+                    self._run_completed = True
 
         def _direct_result_callback(self, result):
             """直接结果回调（无Qt应用时使用）"""
