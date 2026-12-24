@@ -69,6 +69,162 @@ def _qthread_is_running(thread: Optional[QThread]) -> bool:
         return False
 
 
+# 回调签名缓存只保存成功校验的结果，并使用弱引用键避免强持有可调用对象。
+# 已绑定方法与普通函数（含未绑定方法）的签名语义不同，使用两张独立缓存表。
+_CALLBACK_CACHE_LOCK = threading.RLock()
+_CALLBACK_UNBOUND_CACHE = weakref.WeakKeyDictionary()
+_CALLBACK_BOUND_CACHE = weakref.WeakKeyDictionary()
+
+
+class _CallbackSignatureValidator:
+    """共享回调签名校验器与弱引用安全缓存。"""
+
+    @staticmethod
+    def _resolve_cache_key(
+            callback: Callable,
+    ) -> Optional[tuple[weakref.WeakKeyDictionary, Any]]:
+        """解析可缓存回调的缓存表与弱引用键。
+
+        Args:
+            callback: 待校验的回调对象。
+
+        Returns:
+            ``(缓存表, 键)`` 二元组；不可缓存对象返回 ``None``。
+        """
+        if inspect.isfunction(callback):
+            return _CALLBACK_UNBOUND_CACHE, callback
+        if inspect.ismethod(callback):
+            # 绑定方法以 __func__ 为键，不持有绑定实例或方法对象。
+            return _CALLBACK_BOUND_CACHE, callback.__func__
+        return None
+
+    @staticmethod
+    def _count_parameters(
+            callback: Callable,
+            signature: inspect.Signature,
+            callback_name: str,
+    ) -> int:
+        """按既有规则计算回调需要的参数个数。
+
+        Args:
+            callback: 待校验的回调对象。
+            signature: ``inspect.signature`` 得到的签名。
+            callback_name: 回调名称，用于错误消息。
+
+        Returns:
+            回调需要的必需参数个数。
+
+        Raises:
+            ValueError: 存在必填 keyword-only 参数时。
+        """
+        params = list(signature.parameters.values())
+
+        # 仅对未绑定方法剥离 self；普通函数即使首参名为 self 也应接收结果。
+        # （已绑定方法的 signature 本身已不含 self。）
+        if params and params[0].name == "self" and inspect.isfunction(callback):
+            qualname = getattr(callback, "__qualname__", "")
+            if "." in qualname and "<locals>" not in qualname:
+                params = params[1:]
+
+        required_keyword_only = [
+            p.name
+            for p in params
+            if p.kind == p.KEYWORD_ONLY and p.default is p.empty
+        ]
+        if required_keyword_only:
+            raise ValueError(
+                f"{callback_name} has required keyword-only parameters: "
+                + ", ".join(required_keyword_only)
+            )
+
+        # 计算必需参数的数量（没有默认值的参数）
+        positional_params = [
+            p
+            for p in params
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        required_param_count = len(
+            [p for p in positional_params if p.default is p.empty]
+        )
+
+        has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
+        has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
+
+        # 纯 *args 回调按单参数回调处理，使其能接收到结果/异常对象。
+        if has_var_positional and not positional_params:
+            return 1
+
+        if has_var_positional or has_var_keyword:
+            return required_param_count
+
+        # Note: failure_callback 允许声明多个参数，但执行时只会传入异常对象；
+        # 这里只校验签名合法性与计数，不在此限制参数个数。
+
+        return required_param_count
+
+    @staticmethod
+    def validate(callback: Callable, callback_name: str) -> int:
+        """校验回调签名并返回所需参数个数，成功结果会被缓存。
+
+        Args:
+            callback: 待校验的回调对象。
+            callback_name: 回调名称，用于错误消息。
+
+        Returns:
+            回调需要的必需参数个数。
+
+        Raises:
+            TypeError: 回调不可调用时。
+            ValueError: 无法检查签名或存在必填 keyword-only 参数时。
+        """
+        if not callable(callback):
+            raise TypeError(f"{callback_name} must be callable")
+
+        cache: Optional[weakref.WeakKeyDictionary] = None
+        cache_key: Any = None
+        cache_target = _CallbackSignatureValidator._resolve_cache_key(callback)
+        if cache_target is not None:
+            candidate_cache, candidate_key = cache_target
+            try:
+                with _CALLBACK_CACHE_LOCK:
+                    cached = candidate_cache.get(candidate_key)
+            except TypeError:
+                cached = None
+            else:
+                if cached is not None:
+                    return cached
+                cache = candidate_cache
+                cache_key = candidate_key
+
+        try:
+            signature = inspect.signature(callback)
+        except Exception as exc:
+            raise ValueError(
+                f"Cannot inspect {callback_name} signature: {exc}"
+            ) from exc
+
+        param_count = _CallbackSignatureValidator._count_parameters(
+            callback, signature, callback_name
+        )
+
+        if cache is not None:
+            try:
+                with _CALLBACK_CACHE_LOCK:
+                    cache[cache_key] = param_count
+            except TypeError:
+                # 不可哈希或不可弱引用的键跳过缓存，保持原始校验行为。
+                pass
+
+        return param_count
+
+    @staticmethod
+    def clear_cache() -> None:
+        """清空回调签名缓存（供测试与诊断使用）。"""
+        with _CALLBACK_CACHE_LOCK:
+            _CALLBACK_UNBOUND_CACHE.clear()
+            _CALLBACK_BOUND_CACHE.clear()
+
+
 class _TimeoutHandle:
     """Cancellable registration in the shared Python timeout scheduler."""
 
@@ -1294,61 +1450,8 @@ class QThreadWithReturn(QObject):
         return result
 
     def _validate_callback(self, callback: Callable, callback_name: str) -> int:
-        """验证回调函数的参数数量，返回需要的参数个数"""
-        if not callable(callback):
-            raise TypeError(f"{callback_name} must be callable")
-
-        try:
-            sig = inspect.signature(callback)
-        except Exception as e:
-            raise ValueError(
-                f"Cannot inspect {callback_name} signature: {e}"
-            ) from e
-
-        params = list(sig.parameters.values())
-
-        # 仅对未绑定方法剥离 self；普通函数即使首参名为 self 也应接收结果。
-        # （已绑定方法的 signature 本身已不含 self。）
-        if params and params[0].name == "self" and inspect.isfunction(callback):
-            qualname = getattr(callback, "__qualname__", "")
-            if "." in qualname and "<locals>" not in qualname:
-                params = params[1:]
-
-        required_keyword_only = [
-            p.name
-            for p in params
-            if p.kind == p.KEYWORD_ONLY and p.default is p.empty
-        ]
-        if required_keyword_only:
-            raise ValueError(
-                f"{callback_name} has required keyword-only parameters: "
-                + ", ".join(required_keyword_only)
-            )
-
-        # 计算必需参数的数量（没有默认值的参数）
-        positional_params = [
-            p
-            for p in params
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        required_param_count = len(
-            [p for p in positional_params if p.default is p.empty]
-        )
-
-        has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
-        has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
-
-        # 纯 *args 回调按单参数回调处理，使其能接收到结果/异常对象。
-        if has_var_positional and not positional_params:
-            return 1
-
-        if has_var_positional or has_var_keyword:
-            return required_param_count
-
-        # Note: For failure_callback, we allow multiple parameters but will only pass the exception
-        # The validation should not restrict the parameter count, only ensure proper handling during execution
-
-        return required_param_count
+        """验证回调函数的参数数量，返回需要的参数个数。"""
+        return _CallbackSignatureValidator.validate(callback, callback_name)
 
     def _store_result_state(self, result: Any) -> bool:
         """Atomically store a successful terminal result.

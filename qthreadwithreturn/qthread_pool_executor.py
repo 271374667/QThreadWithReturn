@@ -1,5 +1,4 @@
 import contextlib
-import inspect
 import os
 import queue
 import sys
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 from qthreadwithreturn.qthread_with_return import (
     QThreadWithReturn,
+    _CallbackSignatureValidator,
     _dispatch_to_main_thread,
     _ensure_main_dispatcher,
     _validate_timeout_ms,
@@ -858,6 +858,8 @@ class QThreadPoolExecutor:
     def _validate_callback(self, callback: Callable, name: str) -> int:
         """验证回调函数签名并返回参数数量。
 
+        与独立任务共用 ``_CallbackSignatureValidator`` 的规则和弱引用缓存。
+
         Args:
             callback: 要验证的回调函数。
             name: 回调名称，用于错误消息。
@@ -869,50 +871,7 @@ class QThreadPoolExecutor:
             TypeError: 如果callback不可调用。
             ValueError: 如果无法检查callback签名。
         """
-        if not callable(callback):
-            raise TypeError(f"{name} must be callable")
-
-        try:
-            sig = inspect.signature(callback)
-        except Exception as e:
-            raise ValueError(f"Cannot inspect {name} signature: {e}") from e
-
-        params = list(sig.parameters.values())
-
-        # 过滤掉self参数（类方法的第一个参数）
-        if params and params[0].name == "self":
-            params = params[1:]
-
-        required_keyword_only = [
-            p.name
-            for p in params
-            if p.kind == p.KEYWORD_ONLY and p.default is p.empty
-        ]
-        if required_keyword_only:
-            raise ValueError(
-                f"{name} has required keyword-only parameters: "
-                + ", ".join(required_keyword_only)
-            )
-
-        positional_params = [
-            p
-            for p in params
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        required_param_count = len(
-            [p for p in positional_params if p.default is p.empty]
-        )
-
-        has_var_positional = any(p.kind == p.VAR_POSITIONAL for p in params)
-        has_var_keyword = any(p.kind == p.VAR_KEYWORD for p in params)
-
-        if has_var_positional and not positional_params:
-            return 1
-
-        if has_var_positional or has_var_keyword:
-            return required_param_count
-
-        return required_param_count
+        return _CallbackSignatureValidator.validate(callback, name)
 
     def _call_failure_callbacks(self, exception: BaseException) -> None:
         """执行所有任务失败回调。
