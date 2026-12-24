@@ -606,3 +606,116 @@ def test_fail_start_thread_start_failure_wait_does_not_join_unstarted():
     assert isinstance(received[0], RuntimeError)
     with pytest.raises(RuntimeError, match="injected thread start failure"):
         future.result(0)
+
+
+def test_wait_without_joinable_thread_finite_timeout_waits_for_dispatch():
+    """无可 join 线程时有限 wait 超时不得在终态回调完成前返回 True。"""
+    dispatch_entered = threading.Event()
+    release_dispatch = threading.Event()
+    received: list[BaseException] = []
+    start_errors: list[BaseException] = []
+    original_thread_start = threading.Thread.start
+
+    def failing_thread_start(thread: threading.Thread) -> None:
+        if thread.name == "WAIT_TIMEOUT_START_FAIL":
+            raise RuntimeError("injected thread start failure")
+        original_thread_start(thread)
+
+    def run_start() -> None:
+        try:
+            future.start()
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    with patch(_NO_QT, return_value=None):
+        future = QThreadWithReturn(lambda: 1, thread_name="WAIT_TIMEOUT_START_FAIL")
+
+        def on_failure(exc):
+            dispatch_entered.set()
+            assert release_dispatch.wait(5)
+            received.append(exc)
+
+        future.add_failure_callback(on_failure)
+
+        with patch.object(threading.Thread, "start", failing_thread_start):
+            starter = threading.Thread(target=run_start)
+            try:
+                starter.start()
+                assert dispatch_entered.wait(5)
+                assert future._is_finished is True
+                assert future._is_terminal_dispatch_complete() is False
+
+                timeout_started = time.monotonic()
+                assert future.wait(80) is False
+                assert time.monotonic() - timeout_started < 1.0
+                assert future._is_terminal_dispatch_complete() is False
+                assert received == []
+                release_dispatch.set()
+                assert future.wait(3000) is True
+                assert future._is_terminal_dispatch_complete() is True
+                starter.join(5)
+            finally:
+                release_dispatch.set()
+                starter.join(5)
+
+    assert start_errors
+    assert isinstance(start_errors[0], RuntimeError)
+    assert len(received) == 1
+    assert future.wait(-1) is True
+    with pytest.raises(RuntimeError, match="injected thread start failure"):
+        future.result(0)
+
+
+def test_result_waits_for_terminal_dispatch_and_late_callback_runs_once():
+    """非 Qt/non-main result() 必须等终态派发后返回，late callback 恰好执行一次。"""
+    dispatch_entered = threading.Event()
+    release_dispatch = threading.Event()
+    result_done = threading.Event()
+    received: list[BaseException] = []
+    result_state: dict[str, object] = {}
+
+    with patch(_NO_QT, return_value=None):
+        future = QThreadWithReturn(lambda: 1 / 0)
+
+        def blocking_failure(exc):
+            dispatch_entered.set()
+            assert release_dispatch.wait(5)
+            received.append(exc)
+
+        future.add_failure_callback(blocking_failure)
+        future.start()
+        assert dispatch_entered.wait(5)
+        assert future._is_finished is True
+        dispatch_done = getattr(
+            future, "_is_terminal_dispatch_complete", lambda: False
+        )
+        assert dispatch_done() is False
+
+        def run_result() -> None:
+            try:
+                future.result(5000)
+                result_state["error"] = None
+            except BaseException as exc:
+                result_state["error"] = exc
+            result_done.set()
+
+        waiter = threading.Thread(target=run_result)
+        waiter.start()
+        try:
+            assert result_done.wait(0.2) is False
+        finally:
+            release_dispatch.set()
+
+        assert result_done.wait(5)
+        waiter.join(5)
+        assert not waiter.is_alive()
+        assert isinstance(result_state["error"], ZeroDivisionError)
+        assert len(received) == 1
+
+        late_failures: list[BaseException] = []
+        future.add_failure_callback(lambda exc: late_failures.append(exc))
+        # 派发已完成，late callback 立即执行且只执行一次。
+        assert len(late_failures) == 1
+        assert isinstance(late_failures[0], ZeroDivisionError)
+        assert isinstance(future.exception(0), ZeroDivisionError)
+        assert future.wait(0) is True
