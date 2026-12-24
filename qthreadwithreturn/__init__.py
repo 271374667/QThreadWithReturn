@@ -2,7 +2,7 @@ from qthreadwithreturn import qthread_with_return
 from qthreadwithreturn.qthread_with_return import QThreadWithReturn
 from qthreadwithreturn.qthread_pool_executor import QThreadPoolExecutor
 
-__version__ = "1.9.39"
+__version__ = "1.9.49"
 
 __all__ = [
     "QThreadWithReturn",
