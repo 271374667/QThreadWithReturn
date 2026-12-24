@@ -610,14 +610,20 @@ class QThreadWithReturn(QObject):
             >>> thread.cancel()  # 优雅取消
             >>> thread.cancel(force_stop=True)  # 强制终止
         """
+        # 在同一临界区内完成取消标记置位与“尚未启动”判定，避免 start()
+        # 在锁外窗口重置 _cancel_requested 导致取消被静默清除。
+        cancel_before_start = False
         with self._cancel_lock:
             if self._is_finished or self._thread_really_finished or self._cancel_requested:
                 return False
             self._cancel_requested = True
+            if not self._started:
+                self._started = True
+                cancel_before_start = True
 
         # Futures are one-shot. Cancelling before start is a terminal state.
-        if not self._started:
-            self._started = True
+        # 锁外发布状态并派发终态，绝不在持锁期间运行用户回调。
+        if cancel_before_start:
             self._store_stopped_state()
             self._dispatch_terminal()
             return True
@@ -690,6 +696,8 @@ class QThreadWithReturn(QObject):
         that were moved to the executor's ready queue but not yet picked up by
         a worker.  The shared worker must never be terminated.
         """
+        # 与 _execute_pool_task 共用同一把 _cancel_lock：先判定再置位，
+        # 保证“取消已开始还是任务已开始”只能有一个先手。
         with self._cancel_lock:
             if self._is_finished or self._pool_callable_started:
                 return False
@@ -879,12 +887,15 @@ class QThreadWithReturn(QObject):
 
     def _execute_pool_task(self) -> None:
         """Run the callable on the pool worker that claimed this future."""
-        if self._is_finished:
-            return
-        if self._cancel_requested:
+        # 原子地检查终态/取消请求并置位“可调用已开始”，避免取消线程在
+        # 检查与置位之间插入后任务仍被执行；状态发布在锁外进行。
+        with self._cancel_lock:
+            stopped_before_start = self._is_finished or self._cancel_requested
+            if not stopped_before_start:
+                self._pool_callable_started = True
+        if stopped_before_start:
             self._on_stopped()
             return
-        self._pool_callable_started = True
         result: Any = None
         error: Optional[BaseException] = None
         try:
@@ -1170,6 +1181,8 @@ class QThreadWithReturn(QObject):
 
         Returns:
             bool: 如果任务在超时前完成返回 True，否则返回 False。
+            为保持向后兼容，尚未启动的 Future 会立即返回 True（此时
+            ``done()`` 仍为 False）。
 
         Raises:
             TypeError: 如果 timeout_ms 不是数字类型。
@@ -1333,47 +1346,65 @@ class QThreadWithReturn(QObject):
         return required_param_count
 
     def _store_result_state(self, result: Any) -> bool:
-        """Atomically store a successful terminal result."""
-        self._mutex.lock()
-        try:
-            if self._is_finished:
-                return False
-            self._result = result
-            self._exception = None
-            self._is_finished = True
-        finally:
-            self._mutex.unlock()
+        """Atomically store a successful terminal result.
+
+        若超时已被先声明（``_terminal_exception_on_stop`` 非空），必须发布该
+        TimeoutError 终态并返回，保证先声明的终态胜出且 Future 不会悬挂。
+        """
+        # 统一锁序：_cancel_lock -> _mutex；持锁期间不获取回调锁、不派发回调、
+        # 不做阻塞等待。
+        with self._cancel_lock:
+            pending_timeout = self._terminal_exception_on_stop
+            self._mutex.lock()
+            try:
+                if self._is_finished:
+                    return False
+                if pending_timeout is not None:
+                    self._exception = pending_timeout
+                else:
+                    self._result = result
+                    self._exception = None
+                self._is_finished = True
+            finally:
+                self._mutex.unlock()
         self._ensure_completion_event().set()
         return True
 
     def _store_exception_state(self, exception: BaseException) -> bool:
         """Atomically store a failed terminal result, including BaseException."""
-        self._mutex.lock()
-        try:
-            if self._is_finished:
-                return False
-            self._exception = exception
-            self._is_finished = True
-        finally:
-            self._mutex.unlock()
+        # 与结果存储保持同一锁序；若超时已先声明，则以超时异常为准。
+        with self._cancel_lock:
+            pending_timeout = self._terminal_exception_on_stop
+            self._mutex.lock()
+            try:
+                if self._is_finished:
+                    return False
+                self._exception = (
+                    pending_timeout if pending_timeout is not None else exception
+                )
+                self._is_finished = True
+            finally:
+                self._mutex.unlock()
         self._ensure_completion_event().set()
         return True
 
     def _store_stopped_state(self, force_stopped: bool = False) -> bool:
         """Atomically publish cancellation after execution has really stopped."""
-        pending_exception = self._terminal_exception_on_stop
-        if pending_exception is not None:
-            return self._store_exception_state(pending_exception)
-
-        self._mutex.lock()
-        try:
-            if self._is_finished:
-                return False
-            self._is_cancelled = True
-            self._is_force_stopped = force_stopped
-            self._is_finished = True
-        finally:
-            self._mutex.unlock()
+        # 在 _cancel_lock 内读取 pending timeout，再按同一锁序进入 _mutex。
+        with self._cancel_lock:
+            pending_exception = self._terminal_exception_on_stop
+            self._mutex.lock()
+            try:
+                if self._is_finished:
+                    return False
+                if pending_exception is not None:
+                    self._exception = pending_exception
+                else:
+                    self._is_cancelled = True
+                    self._is_force_stopped = force_stopped
+                self._is_finished = True
+            finally:
+                self._mutex.unlock()
         self._ensure_completion_event().set()
         return True
 
@@ -1789,6 +1820,7 @@ class QThreadWithReturn(QObject):
                 "Thread execution timed out"
             )
             self._cancel_requested = True
+        # 离开 _cancel_lock 后才执行可能阻塞的线程等待与事件泵。
         worker = self._worker
         if worker is not None:
             worker._should_stop = True
